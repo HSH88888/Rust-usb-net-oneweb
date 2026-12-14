@@ -1,6 +1,7 @@
 package com.hsh.usbnet;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -8,10 +9,14 @@ import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.usb.UsbManager;
+import android.net.Uri;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -29,6 +34,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -75,6 +81,7 @@ public class MainActivity extends Activity {
     private TextView txValue;
     private TextView connValue;
     private TextView rttValue;
+    private TextView apkValue;
     private TextView statusPill;
     private TextView orderStep1;
     private TextView orderStep2;
@@ -118,6 +125,12 @@ public class MainActivity extends Activity {
 
     private boolean unitIsGb = true;
     private int capPeriod = Guard.PERIOD_MONTHLY;
+    /** 마지막으로 물어본 상대 앱 버전 — 같은 상대에게 업데이트를 반복해 권하지 않으려고. */
+    private int askedPeerVer = -1;
+    /** 앱 업데이트 대화상자가 떠 있는가. */
+    private boolean apkDialogShowing = false;
+    /** 지난 화면 주기의 APK 전송 상태(받음 완료 순간을 한 번만 잡으려고). */
+    private int lastApkState = -1;
     private boolean usageOk = false;
     private long todayBytes = 0;
     private long todayAt = 0;
@@ -334,6 +347,7 @@ public class MainActivity extends Activity {
         txValue = addRow(card, "보낸 양");
         connValue = addRow(card, "활성 연결");
         rttValue = addRow(card, "왕복 지연");
+        apkValue = addRow(card, "앱 업데이트");
         root.addView(card, matchWidth(0, dp(2), 0, dp(2)));
 
         LinearLayout buttons = new LinearLayout(this);
@@ -927,8 +941,10 @@ public class MainActivity extends Activity {
                 : mode == UsbNetService.ROLE_SERVER ? "인터넷 주기 (중계)" : "없음");
 
         int peer = nativeOk ? Native.peerRole() : 255;
-        peerValue.setText(peer == 0 ? "주는 폰과 연결됨"
-                : peer == 1 ? "받는 폰과 연결됨" : "확인 안 됨");
+        int peerVer = nativeOk ? Native.peerAppVer() : 0;
+        String verText = peerVer > 0 ? " · v" + ver(peerVer) : "";
+        peerValue.setText(peer == 0 ? "주는 폰과 연결됨" + verText
+                : peer == 1 ? "받는 폰과 연결됨" + verText : "확인 안 됨");
 
         long rx = running && nativeOk ? Native.rxBytes() : 0;
         long tx = running && nativeOk ? Native.txBytes() : 0;
@@ -949,6 +965,8 @@ public class MainActivity extends Activity {
         connValue.setText(running && nativeOk ? String.valueOf(Native.conns()) : "0");
         int rtt = nativeOk ? Native.rttMs() : 0;
         rttValue.setText(running && rtt > 0 ? rtt + " ms" : "-");
+
+        refreshApk(running, peerVer);
 
         int added = AppLog.added();
         if (added != lastLog) {
@@ -979,6 +997,207 @@ public class MainActivity extends Activity {
             sb.append(lines[i]).append('\n');
         }
         return sb.toString();
+    }
+
+    // --- 앱(APK) 업데이트 --------------------------------------------------
+
+    /**
+     * 앱 업데이트 행과 대화상자를 그린다.
+     *
+     * <ul>
+     *   <li>상대 앱이 **내 앱보다 구버전**이면 "지금 내 앱을 USB로 보낼까요?" 를 묻고,
+     *       [보내기]를 누르면 내 설치 파일(`sourceDir`)의 fd 를 네이티브에 넘긴다.</li>
+     *   <li>상대가 보내 준 APK 를 받아 검증을 마치면(RECEIVED) "설치할까요?" 를 묻는다.</li>
+     * </ul>
+     */
+    private void refreshApk(boolean running, int peerVer) {
+        if (apkValue == null) {
+            return;
+        }
+        int state = nativeOk ? Native.apkState() : Native.APK_IDLE;
+        boolean justReceived = state == Native.APK_RECEIVED && lastApkState != Native.APK_RECEIVED;
+        lastApkState = state;
+
+        if (state == Native.APK_SENDING || state == Native.APK_RECEIVING) {
+            long done = Native.apkProgress();
+            long total = Native.apkTotal();
+            int pct = total > 0 ? (int) Math.min(100L, done * 100L / total) : 0;
+            apkValue.setText((state == Native.APK_SENDING ? "보내는 중 " : "받는 중 ")
+                    + size(done) + " / " + size(total) + " (" + pct + "%)");
+            apkValue.setTextColor(BLUE);
+        } else if (state == Native.APK_SENT) {
+            apkValue.setText("보냄 완료 — v" + ver(Native.apkAppVer()));
+            apkValue.setTextColor(GREEN);
+        } else if (state == Native.APK_RECEIVED) {
+            apkValue.setText("받음 완료 — v" + ver(Native.apkAppVer()) + " (설치 대기)");
+            apkValue.setTextColor(GREEN);
+            if (justReceived) {
+                askInstall();
+            }
+        } else if (state == Native.APK_FAILED) {
+            apkValue.setText("실패 — " + apkErrorText(Native.apkError()));
+            apkValue.setTextColor(RED);
+        } else {
+            apkValue.setText(running && peerVer > 0
+                    ? "내 v" + ver(Native.version()) + " · 상대 v" + ver(peerVer)
+                    : "-");
+            apkValue.setTextColor(DIM);
+        }
+
+        if (running && peerVer > 0 && peerVer < Native.version()
+                && state != Native.APK_SENDING && state != Native.APK_RECEIVING) {
+            askSendApk(peerVer);
+        }
+    }
+
+    /** 상대 앱이 구버전이면 내 APK 를 보낼지 묻는다(상대 버전마다 한 번). */
+    private void askSendApk(final int peerVer) {
+        if (apkDialogShowing || askedPeerVer == peerVer || isFinishing()) {
+            return;
+        }
+        askedPeerVer = peerVer;
+        apkDialogShowing = true;
+        new AlertDialog.Builder(this)
+                .setTitle("상대 폰 앱 업데이트")
+                .setMessage("상대 폰 앱(v" + ver(peerVer) + ")이 구버전입니다. 지금 내 앱(v"
+                        + ver(Native.version()) + ")을 USB로 보낼까요?")
+                .setPositiveButton("보내기", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        sendMyApk();
+                    }
+                })
+                .setNegativeButton("나중에", null)
+                .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(android.content.DialogInterface d) {
+                        apkDialogShowing = false;
+                    }
+                })
+                .show();
+    }
+
+    /** 내 설치 파일(`sourceDir`)을 열어 fd 만 네이티브에 넘긴다(Rust 가 복제해 쓴다). */
+    private void sendMyApk() {
+        ParcelFileDescriptor pfd = null;
+        try {
+            File apk = new File(getApplicationInfo().sourceDir);
+            pfd = ParcelFileDescriptor.open(apk, ParcelFileDescriptor.MODE_READ_ONLY);
+            int rc = Native.sendApkFd(pfd.getFd());
+            if (rc == 0) {
+                AppLog.add("내 앱 APK(" + apk.getName() + ", " + size(apk.length())
+                        + ")를 상대 폰으로 보냅니다");
+            } else {
+                AppLog.add("APK 전송을 시작하지 못했습니다 (code " + rc + ")");
+                Toast.makeText(this, "APK 전송을 시작하지 못했습니다", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception e) {
+            AppLog.add("내 APK 파일을 열지 못했습니다: " + e);
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                    // 이미 닫혔다.
+                }
+            }
+        }
+    }
+
+    /** 상대가 보내 준 새 버전을 받았으면 설치할지 묻는다. */
+    private void askInstall() {
+        if (apkDialogShowing || isFinishing()) {
+            return;
+        }
+        final int v = Native.apkAppVer();
+        AppLog.add("새 앱 v" + ver(v) + " 수신 완료 — 설치 여부를 묻습니다");
+        apkDialogShowing = true;
+        new AlertDialog.Builder(this)
+                .setTitle("앱 업데이트")
+                .setMessage("새 버전(v" + ver(v) + ")을 받았습니다. 설치할까요?")
+                .setPositiveButton("설치", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        installApk("RustUsbNet-v" + ver(v) + ".apk");
+                    }
+                })
+                .setNegativeButton("나중에", null)
+                .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(android.content.DialogInterface d) {
+                        apkDialogShowing = false;
+                    }
+                })
+                .show();
+    }
+
+    /**
+     * 받은 APK 를 설치 화면으로 넘긴다.
+     *
+     * <p>출처를 알 수 없는 앱 설치가 꺼져 있으면 먼저 설정 화면으로 안내한다(Android 8+).
+     * 설치 프로그램은 다른 앱이라 우리 캐시 파일을 직접 못 읽는다 — {@link ApkProvider} URI 로
+     * 읽기 권한을 넘긴다.</p>
+     */
+    private void installApk(String displayName) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("설치 허용이 필요합니다")
+                    .setMessage("이 앱이 출처를 알 수 없는 앱을 설치하도록 허용해야 합니다.\n"
+                            + "설정에서 RustUsbNet 을 허용한 뒤 다시 [설치]를 눌러 주세요.")
+                    .setPositiveButton("설정 열기", new android.content.DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int which) {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:" + getPackageName())));
+                            } catch (Exception e) {
+                                AppLog.add("설치 허용 설정을 열지 못했습니다: " + e);
+                            }
+                        }
+                    })
+                    .setNegativeButton("닫기", null)
+                    .show();
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(ApkProvider.uriFor(ApkProvider.INCOMING, displayName),
+                "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(i);
+            AppLog.add("설치 화면을 엽니다 — " + displayName);
+        } catch (Exception e) {
+            AppLog.add("설치 화면을 열지 못했습니다: " + e);
+            Toast.makeText(this, "설치 화면을 열지 못했습니다", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** `20003` 같은 숫자를 `2.0.3` 으로. */
+    private static String ver(int v) {
+        if (v <= 0) {
+            return "?";
+        }
+        return (v / 10000) + "." + ((v / 100) % 100) + "." + (v % 100);
+    }
+
+    /** APK 전송 실패 이유를 화면 문구로. */
+    private static String apkErrorText(int code) {
+        switch (code) {
+            case Native.APK_ERR_NO_FILE:
+                return "보낼 파일/받을 파일 없음";
+            case Native.APK_ERR_IO:
+                return "파일을 읽거나 쓰지 못함";
+            case Native.APK_ERR_LINK:
+                return "USB 링크 끊김";
+            case Native.APK_ERR_SIZE:
+                return "받은 크기가 다름";
+            case Native.APK_ERR_CRC:
+                return "내용 검증(CRC32) 실패";
+            case Native.APK_ERR_BUSY:
+                return "이미 전송 중";
+            default:
+                return "알 수 없음";
+        }
     }
 
     private void refreshBlock() {

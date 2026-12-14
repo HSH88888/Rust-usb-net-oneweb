@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::apk::ApkXfer;
 use crate::frame::{self, msg, Frame};
 use crate::icmpv4;
 use crate::ipv4::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
@@ -170,6 +171,8 @@ pub struct Client {
     stats: Arc<Stats>,
     log: Arc<dyn Log>,
     cfg: ClientConfig,
+    /// 앱(APK) USB 전송 — 있으면 `APK_*` 프레임은 TCP/UDP 대신 여기로 간다.
+    apk: Option<Arc<ApkXfer>>,
 }
 
 impl Client {
@@ -179,6 +182,18 @@ impl Client {
         link: Arc<LinkWriter>,
         stats: Arc<Stats>,
         log: Arc<dyn Log>,
+    ) -> Self {
+        Client::with_apk(cfg, tun, link, stats, log, None)
+    }
+
+    /// APK 전송을 함께 다루는 클라이언트(엔진이 쓰는 쪽).
+    pub fn with_apk(
+        cfg: ClientConfig,
+        tun: Arc<dyn TunSink>,
+        link: Arc<LinkWriter>,
+        stats: Arc<Stats>,
+        log: Arc<dyn Log>,
+        apk: Option<Arc<ApkXfer>>,
     ) -> Self {
         Client {
             inner: Mutex::new(State {
@@ -198,6 +213,7 @@ impl Client {
             stats,
             log,
             cfg,
+            apk,
         }
     }
 
@@ -226,6 +242,12 @@ impl Client {
 
     /// USB 에서 받은 프레임 하나를 처리한다.
     pub fn on_frame(&self, f: &Frame) {
+        // 앱(APK) 전송 프레임은 TCP/UDP 스택과 무관하다 — 전송 관리자로 넘긴다.
+        if let Some(apk) = &self.apk {
+            if apk.on_frame(f) {
+                return;
+            }
+        }
         let mut out_p = Vec::new();
         let mut out_f = Vec::new();
         {
@@ -656,7 +678,7 @@ fn handle_udp(
 ///
 /// 프로토콜 3 미만(구버전 주는 폰)에게는 보내지 않는다 — 그쪽은 이 프레임을 모른다.
 fn report_windows(st: &mut State, stats: &Stats, min_bytes: usize, out_f: &mut Vec<Frame>) {
-    if stats.peer_ver.load(Ordering::Relaxed) < frame::PROTO_VER {
+    if stats.peer_ver.load(Ordering::Relaxed) < frame::FLOW_VER {
         return;
     }
     for flow in st.tcp.values_mut() {
@@ -674,6 +696,26 @@ fn report_windows(st: &mut State, stats: &Stats, min_bytes: usize, out_f: &mut V
 }
 
 // --- USB → TUN ------------------------------------------------------------
+
+/// 상대 앱 버전(HELLO 3번째 바이트부터)을 기록하고, 처음 드러날 때 한 줄 남긴다.
+/// 구버전 상대의 HELLO 에는 이 값이 없어 0(모름)이 된다.
+fn note_peer_app_ver(stats: &Stats, log: &dyn Log, payload: &[u8]) {
+    let app = frame::parse_app_ver(payload);
+    let prev = stats.peer_app_ver.swap(app, Ordering::Relaxed);
+    if app != 0 && prev != app {
+        log.line(&format!(
+            "상대 앱 v{} — {}",
+            crate::version_text(app),
+            if app < crate::VERSION {
+                "내 앱이 더 새 버전입니다(USB 로 보낼 수 있음)"
+            } else if app > crate::VERSION {
+                "상대 앱이 더 새 버전입니다"
+            } else {
+                "같은 버전"
+            }
+        ));
+    }
+}
 
 fn handle_frame(
     st: &mut State,
@@ -797,6 +839,7 @@ fn handle_frame(
             if let Some(&ver) = f.payload.first() {
                 stats.peer_ver.store(ver, Ordering::Relaxed);
             }
+            note_peer_app_ver(stats, log, &f.payload);
             if let Some(&role) = f.payload.get(1) {
                 stats.peer_role.store(role, Ordering::Relaxed);
                 log.line(&format!(
@@ -814,6 +857,7 @@ fn handle_frame(
             if let Some(&ver) = f.payload.first() {
                 stats.peer_ver.store(ver, Ordering::Relaxed);
             }
+            note_peer_app_ver(stats, log, &f.payload);
             if let Some(&role) = f.payload.get(1) {
                 stats.peer_role.store(role, Ordering::Relaxed);
             }

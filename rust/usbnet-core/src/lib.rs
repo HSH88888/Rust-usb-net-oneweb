@@ -11,8 +11,10 @@
 //! * [`blackhole`] — 데이터 차단 VPN 의 TUN 패킷을 그대로 버리는 드레인
 //! * [`firewall`] — 차단/해제 판단 규칙과 일일 한도 계산(순수 로직)
 //! * [`server`] — 인터넷을 주는 폰: 프레임 ↔ 실제 `std::net` 소켓 중계
+//! * [`apk`] — USB-C 로 앱(APK)을 주고받아 상대 폰 앱을 새 버전으로 올린다
 //! * [`native`] — 안드로이드 접착제(JNI 진입점 + fd 읽기/쓰기 스레드)
 
+pub mod apk;
 pub mod blackhole;
 pub mod client;
 pub mod crc;
@@ -32,8 +34,16 @@ pub mod util;
 /// 인터넷을 받는 폰의 VPN TUN MTU. USB 프레임 한 개가 이 크기를 넘지 않는다.
 pub const MTU: usize = 1500;
 
-/// 코어 버전(숫자만) — 자바 화면·JNI `Native.version()` 이 읽는다. 예: `2_00_02` = 2.0.2.
-pub const VERSION: u32 = 2_00_02;
+/// 코어 버전(숫자만) — 자바 화면·JNI `Native.version()` 이 읽는다. 예: `2_00_03` = 2.0.3.
+///
+/// HELLO 로 상대에게도 이 값이 그대로 실려 간다(`frame::hello_payload`) — 상대 폰 앱이
+/// 구버전이면 화면이 "내 앱을 USB 로 보낼까요" 를 물을 수 있다.
+pub const VERSION: u32 = 2_00_03;
+
+/// `2_00_03` 같은 숫자 버전을 `"2.0.3"` 으로 쓴다(로그·화면·릴리스 문구).
+pub fn version_text(v: u32) -> String {
+    format!("{}.{}.{}", v / 10_000, (v / 100) % 100, v % 100)
+}
 
 /// TUN MTU 안에 들어가는 UDP 페이로드 상한 — MTU(1500) − IPv4(20) − UDP(8) = 1472바이트.
 ///

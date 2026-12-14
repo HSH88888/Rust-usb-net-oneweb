@@ -9,12 +9,14 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use usbnet::apk::{self, ApkXfer};
 use usbnet::client::{Client, ClientConfig, TunSink};
 use usbnet::frame::{msg, Frame, FrameReader};
 use usbnet::ipv4::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
@@ -43,6 +45,12 @@ struct Harness {
     client: Arc<Client>,
     #[allow(dead_code)]
     server: Arc<Server>,
+    /// 양쪽의 APK 전송 관리자 — 어느 쪽이든 상위 버전이면 보낼 수 있다.
+    client_apk: Arc<ApkXfer>,
+    server_apk: Arc<ApkXfer>,
+    /// 각 폰이 "받은 APK 를 저장하는 파일"(자바가 열어 fd 를 넘기는 자리).
+    client_recv: PathBuf,
+    server_recv: PathBuf,
     tun_in: Sender<Vec<u8>>,
     tun_out: Receiver<Vec<u8>>,
     log: Arc<MemoryLog>,
@@ -51,6 +59,26 @@ struct Harness {
     stop: Arc<AtomicBool>,
     client_end: UnixStream,
     server_end: UnixStream,
+}
+
+/// 테스트용 임시 파일 이름(프로세스·시각으로 겹치지 않게).
+fn temp_apk(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("usbnet-e2e-{tag}-{}-{nanos}.apk", std::process::id()))
+}
+
+/// 자바가 넘기는 수신 파일처럼 읽고 쓸 수 있게 연다.
+fn open_rw(path: &PathBuf) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .expect("recv file")
 }
 
 impl Harness {
@@ -72,15 +100,32 @@ impl Harness {
         let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>();
         let (tun_out_tx, tun_out_rx) = mpsc::channel::<Vec<u8>>();
 
-        let client = Arc::new(Client::new(
+        let stop = Arc::new(AtomicBool::new(false));
+        // 받은 APK 를 저장할 파일 — 실제 앱에서는 자바가 열어 fd 만 넘긴다.
+        let client_recv = temp_apk("client-recv");
+        let server_recv = temp_apk("server-recv");
+        let apk_client = Arc::new(ApkXfer::new(
+            client_writer.clone(),
+            log.clone(),
+            stop.clone(),
+            Some(open_rw(&client_recv)),
+        ));
+        let apk_server = Arc::new(ApkXfer::new(
+            server_writer.clone(),
+            log.clone(),
+            stop.clone(),
+            Some(open_rw(&server_recv)),
+        ));
+
+        let client = Arc::new(Client::with_apk(
             ClientConfig::default(),
             Arc::new(ChannelTun { tx: tun_out_tx }),
             client_writer,
             stats_c.clone(),
             log.clone(),
+            Some(apk_client.clone()),
         ));
-        let stop = Arc::new(AtomicBool::new(false));
-        let server = Arc::new(Server::new(
+        let server = Arc::new(Server::with_apk(
             server_writer,
             stats_s.clone(),
             log.clone(),
@@ -89,6 +134,7 @@ impl Harness {
                 udp_idle: Duration::from_secs(5),
             },
             stop.clone(),
+            Some(apk_server.clone()),
         ));
 
         // 링크 수신 스레드
@@ -151,6 +197,10 @@ impl Harness {
         Harness {
             client,
             server,
+            client_apk: apk_client,
+            server_apk: apk_server,
+            client_recv,
+            server_recv,
             tun_in: tun_in_tx,
             tun_out: tun_out_rx,
             log,
@@ -776,4 +826,163 @@ fn tcp_flow_control_stalls_without_app_ack_and_resumes() {
         h.server_stats.snapshot().flow_stalls > 0,
         "크레딧이 바닥나 실제로 기다린 적이 있어야 한다"
     );
+}
+
+// --- v2.0.3: 앱 버전 교환 · USB-C APK 전송 --------------------------------
+
+/// HELLO 로 서로의 **앱 버전**까지 알아야 화면이 "내 앱을 보낼까요" 를 물을 수 있다.
+#[test]
+fn hello_shares_app_version() {
+    let h = Harness::new();
+    let mut ok = false;
+    for _ in 0..100 {
+        thread::sleep(Duration::from_millis(20));
+        if h.client_stats.snapshot().peer_app_ver == usbnet::VERSION
+            && h.server_stats.snapshot().peer_app_ver == usbnet::VERSION
+        {
+            ok = true;
+            break;
+        }
+    }
+    assert!(
+        ok,
+        "서로의 앱 버전(v{})을 알아야 한다 (log: {})",
+        usbnet::version_text(usbnet::VERSION),
+        h.log.joined()
+    );
+}
+
+/// 구버전(v2.0.2 이하) HELLO 에는 앱 버전이 없다 — 0(모름)으로 두어야 화면이
+/// 엉뚱하게 업데이트를 권하지 않는다.
+#[test]
+fn legacy_hello_without_app_version_reads_zero() {
+    // 상대 없는 조용한 소켓 한 쌍 — 구버전 폰이 보내는 2바이트 HELLO 만 흘려보낸다.
+    let (mut peer, server_end) = UnixStream::pair().expect("pair");
+    let stats = Arc::new(Stats::new());
+    let log = Arc::new(MemoryLog::new());
+    let writer = Arc::new(LinkWriter::new(
+        Box::new(server_end.try_clone().expect("clone")),
+        stats.clone(),
+    ));
+    let server = Server::new(
+        writer,
+        stats.clone(),
+        log.clone(),
+        ServerConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut reader = FrameReader::new(server_end.try_clone().expect("clone"));
+
+    let mut buf = Vec::new();
+    Frame::new(msg::HELLO, 0, &[3u8, usbnet::frame::ROLE_CLIENT]).encode(&mut buf);
+    peer.write_all(&buf).expect("write");
+
+    let f = reader.read_frame().expect("read").expect("frame");
+    server.on_frame(&f);
+    assert_eq!(stats.snapshot().peer_ver, 3);
+    assert_eq!(
+        stats.snapshot().peer_app_ver,
+        0,
+        "구버전 HELLO 는 앱 버전 0(모름) (log: {})",
+        log.joined()
+    );
+
+    // 우리가 돌려주는 HELLO_ACK 에는 앱 버전이 실려 있어도 구버전 폰은 앞 2바이트만 읽는다.
+    let mut peer_reader = FrameReader::new(peer.try_clone().expect("clone"));
+    let ack = peer_reader.read_frame().expect("read").expect("frame");
+    assert_eq!(ack.typ, msg::HELLO_ACK);
+    assert_eq!(ack.payload[1], usbnet::frame::ROLE_SERVER);
+}
+
+/// 받는 쪽이 검증(RECEIVED/FAILED)까지 마칠 때까지 기다린다.
+fn wait_apk(x: &ApkXfer) -> u8 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match x.state() {
+            apk::STATE_RECEIVED | apk::STATE_FAILED => return x.state(),
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    x.state()
+}
+
+/// 상위 버전 폰(서버 역할)이 USB-C 링크로 자기 APK 를 보내면, 하위 버전 폰이 그대로 받아
+/// 파일이 원본과 같아야 한다(크기·CRC32 검증까지 통과).
+#[test]
+fn apk_is_sent_over_the_usb_link_to_the_other_phone() {
+    let h = Harness::new();
+    let data: Vec<u8> = (0..300_000u32).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    let src = temp_apk("send");
+    std::fs::write(&src, &data).expect("write src");
+
+    assert_eq!(
+        h.server_apk.send(std::fs::File::open(&src).expect("src")),
+        0,
+        "전송을 시작해야 한다 (log: {})",
+        h.log.joined()
+    );
+    assert_eq!(wait_apk(&h.client_apk), apk::STATE_RECEIVED, "log: {}", h.log.joined());
+    assert_eq!(h.client_apk.error(), apk::ERR_NONE);
+    assert_eq!(h.client_apk.app_ver(), usbnet::VERSION);
+    assert_eq!(h.client_apk.total(), data.len() as u64);
+    assert_eq!(h.client_apk.progress(), data.len() as u64);
+    assert_eq!(h.server_apk.state(), apk::STATE_SENT);
+    assert_eq!(
+        std::fs::read(&h.client_recv).expect("read recv"),
+        data,
+        "받은 APK 가 원본과 같아야 한다"
+    );
+}
+
+/// 반대 방향도 된다 — 받는 폰(클라이언트 역할)이 상위 버전이면 보내는 쪽이 된다.
+#[test]
+fn apk_can_be_sent_from_the_client_side_too() {
+    let h = Harness::new();
+    let data: Vec<u8> = (0..120_000u32).map(|i| ((i * 7 + 3) % 253) as u8).collect();
+    let src = temp_apk("send-client");
+    std::fs::write(&src, &data).expect("write src");
+
+    assert_eq!(
+        h.client_apk.send(std::fs::File::open(&src).expect("src")),
+        0,
+        "클라이언트 쪽에서도 전송을 시작할 수 있어야 한다"
+    );
+    assert_eq!(wait_apk(&h.server_apk), apk::STATE_RECEIVED, "log: {}", h.log.joined());
+    assert_eq!(h.server_apk.error(), apk::ERR_NONE);
+    assert_eq!(
+        std::fs::read(&h.server_recv).expect("read recv"),
+        data,
+        "반대 방향도 그대로 받아야 한다"
+    );
+}
+
+/// APK 전송은 TCP 중계와 같은 링크를 나눠 쓴다 — 전송 중에도 터널이 계속 돌아야 한다.
+#[test]
+fn apk_transfer_does_not_break_the_tunnel() {
+    let (port, _srv) = tcp_echo_server();
+    let h = Harness::new();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+    let src = temp_apk("send-busy");
+    std::fs::write(&src, &data).expect("write src");
+    assert_eq!(h.server_apk.send(std::fs::File::open(&src).expect("src")), 0);
+
+    // 전송이 흐르는 동안 TCP 연결도 그대로 열리고 데이터가 왕복해야 한다.
+    let mut app = AppTcp::new(41_300, [127, 0, 0, 1], port);
+    app.seq = 500_000;
+    h.send_packet(app.packet(tcpseg::SYN, &[]));
+    let synack = h.wait_tcp(app.local_port, app.remote_port);
+    app.ack = synack.seq.wrapping_add(1);
+    app.seq = app.seq.wrapping_add(1);
+    h.send_packet(app.packet(tcpseg::ACK, &[]));
+    let payload = b"apk-while-tunnel";
+    h.send_packet(app.packet(tcpseg::ACK | tcpseg::PSH, payload));
+    app.seq = app.seq.wrapping_add(payload.len() as u32);
+
+    let mut got = Vec::new();
+    while got.len() < payload.len() {
+        let seg = h.wait_tcp(app.local_port, app.remote_port);
+        got.extend_from_slice(&seg.payload);
+    }
+    assert_eq!(&got, payload);
+    assert_eq!(wait_apk(&h.client_apk), apk::STATE_RECEIVED, "log: {}", h.log.joined());
 }

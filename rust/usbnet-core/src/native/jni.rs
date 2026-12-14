@@ -1,18 +1,24 @@
 //! 자바(`com.hsh.usbnet.Native`) ↔ Rust. fd 와 숫자만 주고받는다.
 
+use std::fs::File;
 use std::os::raw::c_void;
 use std::sync::{Arc, Mutex};
 
+use crate::apk::{self, ApkXfer};
 use crate::blackhole::Drain;
 use crate::firewall::{self, Input, NetworkKind, Session};
 use crate::stats::{Snapshot, LINK_DOWN};
 
 use super::engine::{Engine, EngineConfig};
+use super::fds::{dup_fd, file_from_fd};
 
 static ENGINE: Mutex<Option<Arc<Engine>>> = Mutex::new(None);
 
 /// 블랙홀 드레인(데이터 차단 VPN) — 한 번에 하나만 돈다.
 static BLACKHOLE: Mutex<Option<Arc<Drain>>> = Mutex::new(None);
+
+/// 엔진이 시작되기 전에 자바가 넘긴 APK 수신 파일 — 시작할 때 엔진이 가져간다.
+static PENDING_RECV: Mutex<Option<File>> = Mutex::new(None);
 
 fn current() -> Option<Arc<Engine>> {
     ENGINE.lock().ok().and_then(|g| g.as_ref().cloned())
@@ -51,6 +57,8 @@ pub extern "C" fn Java_com_hsh_usbnet_Native_start(
         tun,
         log,
         role,
+        // 자바가 미리 넘겨 둔 APK 수신 파일(없으면 None).
+        apk_recv: PENDING_RECV.lock().ok().and_then(|mut g| g.take()),
     };
     match Engine::start(cfg) {
         Ok(e) => {
@@ -119,6 +127,101 @@ pub extern "C" fn Java_com_hsh_usbnet_Native_udpOpen(_env: *mut c_void, _class: 
 #[no_mangle]
 pub extern "C" fn Java_com_hsh_usbnet_Native_version(_env: *mut c_void, _class: *mut c_void) -> i32 {
     crate::VERSION as i32
+}
+
+/// 상대 폰 앱 버전(HELLO 로 받은 `2_00_02` 같은 값, 0 = 구버전/모름).
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_peerAppVer(_env: *mut c_void, _class: *mut c_void) -> i32 {
+    snapshot().peer_app_ver as i32
+}
+
+// --- 앱(APK) USB 전송 ---------------------------------------------------
+//
+// 파일 경로 문자열은 JNI 로 넘기지 않는다 — 자바가 자기 파일을 열어 fd 만 주고,
+// 여기서 `dup` 해 쓴다(이 모듈의 원칙: fd 와 숫자만 오간다).
+
+/// 자바가 넘긴 fd 를 복제해 `File` 로 감싼다(자바 쪽 사본은 자바가 바로 닫아도 된다).
+fn take_file(fd: i32) -> Option<File> {
+    let d = dup_fd(fd).ok()?;
+    Some(file_from_fd(d))
+}
+
+fn apk_xfer() -> Option<Arc<ApkXfer>> {
+    current().map(|e| e.apk())
+}
+
+/// 받은 APK 를 저장할 파일을 등록한다(자바가 연 파일의 fd). 0 = 성공, -1 = 실패/로드 안 됨.
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_setApkRecvFd(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    fd: i32,
+) -> i32 {
+    let Some(file) = take_file(fd) else { return -1 };
+    match apk_xfer() {
+        Some(apk) => {
+            apk.set_recv_file(file);
+            0
+        }
+        // 엔진이 아직 없다 — 다음 시작 때 가져가게 둔다.
+        None => {
+            if let Ok(mut g) = PENDING_RECV.lock() {
+                *g = Some(file);
+            }
+            0
+        }
+    }
+}
+
+/// 내 APK 파일(fd)을 상대 폰으로 보낸다. 0 = 시작함, 음수 = 시작 못 함(-`apk::ERR_*`).
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_sendApkFd(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    fd: i32,
+) -> i32 {
+    let Some(apk) = apk_xfer() else { return -1 };
+    let Some(file) = take_file(fd) else { return -1 };
+    apk.send(file)
+}
+
+/// APK 전송 상태(`apk::STATE_*`).
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkState(_env: *mut c_void, _class: *mut c_void) -> i32 {
+    apk_xfer().map(|a| a.state() as i32).unwrap_or(apk::STATE_IDLE as i32)
+}
+
+/// 마지막 실패 이유(`apk::ERR_*`).
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkError(_env: *mut c_void, _class: *mut c_void) -> i32 {
+    apk_xfer().map(|a| a.error() as i32).unwrap_or(0)
+}
+
+/// 지금까지 옮긴 바이트 수(보내는 중이면 보낸 만큼, 받는 중이면 받은 만큼).
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkProgress(_env: *mut c_void, _class: *mut c_void) -> i64 {
+    apk_xfer().map(|a| a.progress() as i64).unwrap_or(0)
+}
+
+/// 이번(또는 마지막) 전송의 전체 바이트 수.
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkTotal(_env: *mut c_void, _class: *mut c_void) -> i64 {
+    apk_xfer().map(|a| a.total() as i64).unwrap_or(0)
+}
+
+/// 이번(또는 마지막) 전송의 앱 버전 — 보낼 때는 내 버전, 받을 때는 상대가 알려 준 버전.
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkAppVer(_env: *mut c_void, _class: *mut c_void) -> i32 {
+    apk_xfer().map(|a| a.app_ver() as i32).unwrap_or(0)
+}
+
+/// 끝난 전송 상태를 IDLE 로 돌린다(자바가 설치 안내를 처리한 뒤). 0 = 성공.
+#[no_mangle]
+pub extern "C" fn Java_com_hsh_usbnet_Native_apkReset(_env: *mut c_void, _class: *mut c_void) -> i32 {
+    if let Some(apk) = apk_xfer() {
+        apk.reset();
+    }
+    0
 }
 
 // --- 데이터 차단(블랙홀) ------------------------------------------------

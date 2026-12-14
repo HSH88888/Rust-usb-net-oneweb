@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
 
+import java.io.File;
 import java.util.Collections;
 import java.util.List;
 
@@ -274,11 +275,48 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
         link = new UsbLink(this, this);
         running = true;
+        prepareApkTarget();
         link.begin(newRole, tunFd);
         AppLog.add("연결 순서 — " + UsbLink.ORDER_STEP1 + " → " + UsbLink.ORDER_STEP2);
         updateNotification();
 
         reapply(newRole == ROLE_SERVER ? "주기 시작" : "USB 터널 시작");
+    }
+
+    /**
+     * 상대가 보내 줄 APK 를 받을 파일을 열어 **fd 만** 네이티브에 넘긴다.
+     *
+     * <p>Rust 코어는 경로를 다루지 않는다 — 자바가 연 파일을 `dup` 해서 그 fd 에 바이트를 쓴다.
+     * 자바 쪽 서술자는 곧바로 닫아도 된다(복제본이 살아 있다). 다음 모드를 시작할 때마다
+     * 새로 열어 앞서 받다 만 내용을 지운다.</p>
+     */
+    private void prepareApkTarget() {
+        ParcelFileDescriptor pfd = null;
+        try {
+            File dir = ApkProvider.dir(this);
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                AppLog.add("APK 받을 폴더를 만들지 못했습니다");
+                return;
+            }
+            File target = new File(dir, ApkProvider.INCOMING);
+            pfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_CREATE
+                    | ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_TRUNCATE);
+            int rc = Native.setApkRecvFd(pfd.getFd());
+            if (rc != 0) {
+                AppLog.add("APK 받을 파일을 네이티브에 넘기지 못했습니다 (code " + rc + ")");
+            }
+        } catch (Throwable t) {
+            // 네이티브를 불러오지 못한 경우도 있다 — 터널은 그대로 돈다.
+            AppLog.add("APK 받을 파일을 열지 못했습니다: " + t);
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                    // 이미 닫혔다.
+                }
+            }
+        }
     }
 
     private ParcelFileDescriptor establishUsbVpn() {

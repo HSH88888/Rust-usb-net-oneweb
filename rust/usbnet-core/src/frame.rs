@@ -29,14 +29,25 @@ pub const MAX_PAYLOAD: usize = 32 * 1024;
 /// * 1 — 1600바이트 프레임까지(≤ v1.0.2)
 /// * 2 — 32768바이트 프레임까지(v1.0.3~)
 /// * 3 — TCP 흐름 제어(`TCP_WINDOW` 크레딧) 사용(v2.0.2~)
+/// * 4 — 앱(APK) USB 전송(`APK_OFFER`/`APK_CHUNK`/`APK_DONE`) 사용(v2.0.3~)
 ///
 /// 판이 올라갈 때마다 "그 판부터 되는 것"이 하나씩 늘어나므로, 각 기능은 자기 판과
 /// 비교해 켠다. 상대가 어느 판인지 모르면 0 으로 두고 가장 옛 동작(1600·흐름 제어 없음)을
 /// 쓴다 — 그래야 구버전 폰과 이어도 프레임이 잘리지 않고 프로토콜이 어긋나지 않는다.
-pub const PROTO_VER: u8 = 3;
+pub const PROTO_VER: u8 = 4;
 
-/// 프레임을 32KB 까지 키운 판. 이 판 이상인 상대에게만 32KB 프레임을 보낸다
-/// (`PROTO_VER` 를 3 으로 올렸다고 32KB 를 못 받는 v2 상대에게 큰 프레임을 보내면 안 된다).
+/// 앱(APK) 전송을 할 수 있는 판. 이 판 이상인 상대하고만 APK 프레임을 주고받는다
+/// (그 아래 상대는 `APK_*` 메시지를 모르므로 보내 봐야 버려진다).
+pub const APK_VER: u8 = 4;
+
+/// TCP 흐름 제어(`TCP_WINDOW` 크레딧)를 쓰는 판(v2.0.2~).
+///
+/// **`PROTO_VER` 로 판단하면 안 된다**: 판이 4 로 올라간 뒤에도 판 3 상대(v2.0.2)는
+/// 크레딧을 주고받으므로, 기능마다 자기 판과 비교해 켜야 한다.
+pub const FLOW_VER: u8 = 3;
+
+/// 32KB 프레임을 보내는 판. 이 판 이상인 상대에게만 32KB 프레임을 보낸다
+/// (`PROTO_VER` 를 4 로 올렸다고 32KB 를 못 받는 v1 상대에게 큰 프레임을 보내면 안 된다).
 pub const FRAME_VER_32K: u8 = 2;
 
 /// 구버전(프로토콜 1) 상대에게 보낼 때의 프레임 페이로드 상한.
@@ -66,6 +77,17 @@ pub mod msg {
     /// payload = 송신 시각(ms, u64 BE)
     pub const PING: u8 = 0x30;
     pub const PONG: u8 = 0x31;
+    /// 앱(APK) 전송 시작(판 4~): payload = app_ver(4, BE) + total_bytes(8, BE)
+    ///
+    /// session 은 이번 전송의 번호다 — 받는 쪽은 이 번호가 맞는 조각만 파일에 쓴다
+    /// (끊겼다 다시 붙은 뒤에 늦게 도착한 지난 전송의 조각을 섞지 않는다).
+    pub const APK_OFFER: u8 = 0x40;
+    /// APK 파일 조각: payload = 파일 바이트(최대 [`crate::apk::CHUNK`])
+    pub const APK_CHUNK: u8 = 0x41;
+    /// APK 전송 끝: payload = total_bytes(8, BE) + crc32(4, BE)
+    ///
+    /// 받는 쪽은 이 두 값으로 크기와 내용을 확인한 뒤에만 설치를 권한다.
+    pub const APK_DONE: u8 = 0x42;
 }
 
 pub const CLOSE_FIN: u8 = 0;
@@ -222,8 +244,67 @@ fn read_fully<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 
 // --- 메시지별 페이로드 도우미 -------------------------------------------
 
-pub fn hello_payload(role: u8) -> [u8; 2] {
-    [PROTO_VER, role]
+/// 링크 인사 — `[프로토콜 판, 역할, 앱 버전(4, BE)]` 6바이트.
+///
+/// 앞 두 바이트는 v1.0.x 부터 그대로라 **구버전 폰과 그대로 맞물린다**(그쪽은 첫 바이트만
+/// 읽고 나머지는 무시한다). 세 번째부터의 앱 버전은 v2.0.3 부터라, 없으면 [`parse_app_ver`]
+/// 가 0(모름)을 돌려준다.
+pub fn hello_payload(role: u8) -> [u8; 6] {
+    let mut p = [0u8; 6];
+    p[0] = PROTO_VER;
+    p[1] = role;
+    p[2..6].copy_from_slice(&crate::VERSION.to_be_bytes());
+    p
+}
+
+/// HELLO/HELLO_ACK 페이로드에서 상대 앱 버전을 읽는다 — 4바이트가 없으면(구버전) 0.
+pub fn parse_app_ver(payload: &[u8]) -> u32 {
+    if payload.len() < 6 {
+        return 0;
+    }
+    u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]])
+}
+
+/// `APK_OFFER` 페이로드 — 앱 버전(4) + 전체 바이트 수(8).
+pub fn apk_offer_payload(app_ver: u32, total: u64) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(&app_ver.to_be_bytes());
+    p[4..12].copy_from_slice(&total.to_be_bytes());
+    p
+}
+
+pub fn parse_apk_offer(payload: &[u8]) -> Option<(u32, u64)> {
+    if payload.len() < 12 {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]),
+        u64::from_be_bytes([
+            payload[4], payload[5], payload[6], payload[7], payload[8], payload[9], payload[10],
+            payload[11],
+        ]),
+    ))
+}
+
+/// `APK_DONE` 페이로드 — 전체 바이트 수(8) + CRC32(4).
+pub fn apk_done_payload(total: u64, crc32: u32) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[..8].copy_from_slice(&total.to_be_bytes());
+    p[8..12].copy_from_slice(&crc32.to_be_bytes());
+    p
+}
+
+pub fn parse_apk_done(payload: &[u8]) -> Option<(u64, u32)> {
+    if payload.len() < 12 {
+        return None;
+    }
+    Some((
+        u64::from_be_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]),
+        u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]),
+    ))
 }
 
 pub fn open_payload(dst: [u8; 4], port: u16) -> [u8; 6] {
@@ -392,6 +473,40 @@ mod tests {
     }
 
     #[test]
+    fn hello_payload_carries_app_version_for_new_peers() {
+        let p = hello_payload(ROLE_SERVER);
+        // 앞 2바이트는 v1.0.x 와 같은 자리 — 구버전 폰이 그대로 읽는다.
+        assert_eq!(&p[..2], &[PROTO_VER, ROLE_SERVER]);
+        assert_eq!(parse_app_ver(&p), crate::VERSION);
+        // 앱 버전이 없는 구버전(2바이트) HELLO 는 0(모름).
+        assert_eq!(parse_app_ver(&[PROTO_VER, ROLE_SERVER]), 0);
+        assert_eq!(parse_app_ver(&[]), 0);
+    }
+
+    #[test]
+    fn apk_payloads_roundtrip() {
+        let total = 5_234_567u64;
+        let offer = apk_offer_payload(2_00_04, total);
+        assert_eq!(offer.len(), 12);
+        assert_eq!(parse_apk_offer(&offer), Some((2_00_04, total)));
+        assert_eq!(parse_apk_offer(&offer[..11]), None);
+
+        let done = apk_done_payload(total, 0xDEAD_BEEF);
+        assert_eq!(done.len(), 12);
+        assert_eq!(parse_apk_done(&done), Some((total, 0xDEAD_BEEF)));
+        assert_eq!(parse_apk_done(&[0u8; 8]), None);
+
+        // 프레임으로 실어도 그대로다(세션 = 전송 번호).
+        let f = Frame::new(msg::APK_OFFER, 7, &offer);
+        let mut buf = Vec::new();
+        f.encode(&mut buf);
+        let back = decode(&buf).unwrap();
+        assert_eq!(back.typ, msg::APK_OFFER);
+        assert_eq!(back.session, 7);
+        assert_eq!(parse_apk_offer(&back.payload), Some((2_00_04, total)));
+    }
+
+    #[test]
     fn window_payload_roundtrip() {
         let f = Frame::new(msg::TCP_WINDOW, 12, &window_payload(32 * 1024));
         let mut buf = Vec::new();
@@ -406,9 +521,13 @@ mod tests {
 
     #[test]
     fn protocol_versions_are_ordered() {
-        // 흐름 제어 판이 프레임 판보다 위에 있어야 한다 — 판으로 기능을 켜기 때문이다.
+        // 각 기능은 자기 판과 비교해 켠다 — 판이 올라가도 옛 상대가 그 기능을 잃지 않는다.
         assert!(PROTO_VER > FRAME_VER_32K);
+        assert!(PROTO_VER > FLOW_VER);
         assert_eq!(FRAME_VER_32K, 2);
-        assert_eq!(PROTO_VER, 3);
+        assert_eq!(FLOW_VER, 3, "v2.0.2 상대도 흐름 제어를 쓴다");
+        // v2.0.3: 앱(APK) 전송 판.
+        assert_eq!(PROTO_VER, 4);
+        assert_eq!(APK_VER, 4);
     }
 }

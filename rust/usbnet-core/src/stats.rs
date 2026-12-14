@@ -25,6 +25,8 @@ pub struct Stats {
     pub peer_role: AtomicU8,
     /// 상대가 알려 준 프레임 형식 판(HELLO 첫 바이트, 0 = 아직 모름)
     pub peer_ver: AtomicU8,
+    /// 상대 폰의 앱 버전(HELLO 로 받은 `2_00_02` 같은 값, 0 = 구버전/모름)
+    pub peer_app_ver: AtomicU32,
     pub tcp_open: AtomicU64,
     pub udp_open: AtomicU64,
     /// 열지 못한 연결
@@ -63,6 +65,7 @@ impl Stats {
             link: self.link.load(Ordering::Relaxed),
             peer_role: self.peer_role.load(Ordering::Relaxed),
             peer_ver: self.peer_ver.load(Ordering::Relaxed),
+            peer_app_ver: self.peer_app_ver.load(Ordering::Relaxed),
             tcp_open: self.tcp_open.load(Ordering::Relaxed),
             udp_open: self.udp_open.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
@@ -84,6 +87,7 @@ pub struct Snapshot {
     pub link: u8,
     pub peer_role: u8,
     pub peer_ver: u8,
+    pub peer_app_ver: u32,
     pub tcp_open: u64,
     pub udp_open: u64,
     pub failed: u64,
@@ -108,8 +112,20 @@ mod tests {
         assert_eq!(snap.link_tx, 7);
         assert_eq!(snap.conns, 3);
         assert_eq!(snap.peer_role, 255);
+        assert_eq!(snap.peer_ver, 0);
+        assert_eq!(snap.peer_app_ver, 0, "모르면 0 — 구버전/미확인");
         assert_eq!(snap.flow_stalls, 0);
         assert_eq!(snap.udp_blocked, 0);
         assert_eq!(snap.udp_oversized, 0);
+    }
+
+    #[test]
+    fn peer_app_version_is_recorded_and_cleared() {
+        let s = Stats::new();
+        s.peer_app_ver.store(crate::VERSION, Ordering::Relaxed);
+        assert_eq!(s.snapshot().peer_app_ver, crate::VERSION);
+        // 구버전 상대가 이으면 0 으로 되돌아간다(HELLO 마다 갱신).
+        s.peer_app_ver.store(0, Ordering::Relaxed);
+        assert_eq!(s.snapshot().peer_app_ver, 0);
     }
 }

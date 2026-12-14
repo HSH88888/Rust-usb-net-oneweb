@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::apk::ApkXfer;
 use crate::frame::{self, msg, Frame};
 use crate::linkio::LinkWriter;
 use crate::log::Log;
@@ -36,8 +37,10 @@ fn chunk_for(stats: &Stats) -> usize {
 }
 
 /// TCP 흐름 제어를 쓸 상대인가(프로토콜 3 이상). 그 아래 상대는 예전처럼 묵묵히 밀어 넣는다.
+///
+/// `PROTO_VER`(4)가 아니라 기능 판 `FLOW_VER`(3)와 비교한다 — v2.0.2 상대도 크레딧을 쓴다.
 fn flow_control_for(stats: &Stats) -> bool {
-    stats.peer_ver.load(Ordering::Relaxed) >= frame::PROTO_VER
+    stats.peer_ver.load(Ordering::Relaxed) >= frame::FLOW_VER
 }
 
 /// 세션마다 처음 주는 크레딧 — 256KB.
@@ -151,6 +154,8 @@ pub struct Server {
     last_ping: Mutex<Instant>,
     /// 엔진 중지 스레드 — 크레딧을 기다리는 중계 스레드가 즉시 깨어나도록.
     stop: Arc<AtomicBool>,
+    /// 앱(APK) USB 전송 — 있으면 `APK_*` 프레임은 중계 대신 여기로 간다.
+    apk: Option<Arc<ApkXfer>>,
 }
 
 impl Server {
@@ -161,6 +166,18 @@ impl Server {
         cfg: ServerConfig,
         stop: Arc<AtomicBool>,
     ) -> Self {
+        Server::with_apk(link, stats, log, cfg, stop, None)
+    }
+
+    /// APK 전송을 함께 다루는 중계기(엔진이 쓰는 쪽).
+    pub fn with_apk(
+        link: Arc<LinkWriter>,
+        stats: Arc<Stats>,
+        log: Arc<dyn Log>,
+        cfg: ServerConfig,
+        stop: Arc<AtomicBool>,
+        apk: Option<Arc<ApkXfer>>,
+    ) -> Self {
         Server {
             link,
             stats,
@@ -169,6 +186,7 @@ impl Server {
             cfg,
             last_ping: Mutex::new(Instant::now()),
             stop,
+            apk,
         }
     }
 
@@ -179,6 +197,12 @@ impl Server {
     }
 
     pub fn on_frame(&self, f: &Frame) {
+        // 앱(APK) 전송 프레임은 인터넷 중계와 무관하다 — 전송 관리자로 넘긴다.
+        if let Some(apk) = &self.apk {
+            if apk.on_frame(f) {
+                return;
+            }
+        }
         match f.typ {
             msg::TCP_OPEN => {
                 let Some((ip, port)) = frame::parse_open(&f.payload) else { return };
@@ -299,11 +323,27 @@ impl Server {
     /// `frame length out of range` 로 거부하며 링크를 끊어 버리기 때문이다.
     fn note_peer_version(&self, f: &Frame) {
         let Some(&ver) = f.payload.first() else { return };
+        // 앱 버전(HELLO 3번째 바이트부터) — 구버전 상대는 없으므로 0 이 된다.
+        let app = frame::parse_app_ver(&f.payload);
+        let prev_app = self.stats.peer_app_ver.swap(app, Ordering::Relaxed);
+        if app != 0 && prev_app != app {
+            self.log.line(&format!(
+                "상대 앱 v{} — {}",
+                crate::version_text(app),
+                if app < crate::VERSION {
+                    "내 앱이 더 새 버전입니다(USB 로 보낼 수 있음)"
+                } else if app > crate::VERSION {
+                    "상대 앱이 더 새 버전입니다"
+                } else {
+                    "같은 버전"
+                }
+            ));
+        }
         let prev = self.stats.peer_ver.swap(ver, Ordering::Relaxed);
         if prev != ver {
             self.log.line(&format!(
                 "상대 프로토콜 v{ver} — {}",
-                if ver >= frame::PROTO_VER {
+                if ver >= frame::FRAME_VER_32K {
                     "32KB 프레임"
                 } else {
                     "1.4KB 프레임(구버전 호환)"
@@ -597,7 +637,7 @@ mod tests {
         stats.peer_ver.store(frame::FRAME_VER_32K, Ordering::Relaxed);
         assert_eq!(chunk_for(&stats), MAX_CHUNK);
         // 흐름 제어(판 3) 상대도 같은 프레임 크기를 쓴다.
-        stats.peer_ver.store(frame::PROTO_VER, Ordering::Relaxed);
+        stats.peer_ver.store(frame::FLOW_VER, Ordering::Relaxed);
         assert_eq!(chunk_for(&stats), MAX_CHUNK);
         assert_eq!(MAX_CHUNK, 32 * 1024);
         // 프레임 상한 안에 들어간다(길이 필드 u16).
@@ -612,7 +652,11 @@ mod tests {
         assert!(!flow_control_for(&stats));
         stats.peer_ver.store(2, Ordering::Relaxed);
         assert!(!flow_control_for(&stats));
-        stats.peer_ver.store(3, Ordering::Relaxed);
+        // v2.0.2(판 3) 상대는 크레딧을 쓴다.
+        stats.peer_ver.store(frame::FLOW_VER, Ordering::Relaxed);
+        assert!(flow_control_for(&stats));
+        // 판이 4(v2.0.3)로 올라간 상대도 그대로 흐름 제어를 쓴다(PROTO_VER 와 비교하면 안 된다).
+        stats.peer_ver.store(frame::PROTO_VER, Ordering::Relaxed);
         assert!(flow_control_for(&stats));
     }
 

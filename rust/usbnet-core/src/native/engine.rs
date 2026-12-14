@@ -1,11 +1,13 @@
 //! 터널 엔진: 자바가 넘긴 fd 들로 읽기/쓰기 스레드를 만들고 통계를 노출한다.
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::apk::ApkXfer;
 use crate::client::{Client, ClientConfig};
 use crate::frame::{FrameReader, HEADER_LEN, TRAILER_LEN};
 use crate::linkio::LinkWriter;
@@ -29,6 +31,8 @@ pub struct EngineConfig {
     /// 로그 파이프(없으면 -1)
     pub log: i32,
     pub role: i32,
+    /// 받은 APK 를 쓸 파일(fd 복제본). 자바가 미리 열어 넘기고, 없으면 받기만 못 한다.
+    pub apk_recv: Option<File>,
 }
 
 pub struct Engine {
@@ -37,6 +41,8 @@ pub struct Engine {
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub client: Option<Arc<Client>>,
     pub server: Option<Arc<Server>>,
+    /// 앱(APK) USB 전송 — 화면이 JNI 로 진행 상황을 물어 본다.
+    apk: Arc<ApkXfer>,
 }
 
 impl Engine {
@@ -58,6 +64,13 @@ impl Engine {
         let writer_file = file_from_fd(usb_out);
 
         let link = Arc::new(LinkWriter::new(Box::new(writer_file), stats.clone()));
+        // 앱(APK) 전송 — 주는 폰·받는 폰 어느 쪽에서든 같은 링크로 주고받는다.
+        let apk = Arc::new(ApkXfer::new(
+            link.clone(),
+            log.clone(),
+            stop.clone(),
+            cfg.apk_recv,
+        ));
 
         let mut client: Option<Arc<Client>> = None;
         let mut server: Option<Arc<Server>> = None;
@@ -65,12 +78,13 @@ impl Engine {
 
         if cfg.role == ROLE_SERVER {
             log.line("엔진 시작 — 인터넷 주기(서버)");
-            let srv = Arc::new(Server::new(
+            let srv = Arc::new(Server::with_apk(
                 link.clone(),
                 stats.clone(),
                 log.clone(),
                 ServerConfig::default(),
                 stop.clone(),
+                Some(apk.clone()),
             ));
             srv.hello();
             server = Some(srv.clone());
@@ -110,7 +124,7 @@ impl Engine {
             let tun_read = dup_fd(cfg.tun)?;
             let sink = Arc::new(TunFd::new(file_from_fd(tun_write)));
 
-            let cli = Arc::new(Client::new(
+            let cli = Arc::new(Client::with_apk(
                 ClientConfig {
                     tun_ip: TUN_IP,
                     mtu: crate::MTU,
@@ -119,6 +133,7 @@ impl Engine {
                 link.clone(),
                 stats.clone(),
                 log.clone(),
+                Some(apk.clone()),
             ));
             cli.hello();
             client = Some(cli.clone());
@@ -203,7 +218,13 @@ impl Engine {
             threads: Mutex::new(threads),
             client,
             server,
+            apk,
         }))
+    }
+
+    /// APK 전송 관리자 — 자바(`Native.sendApkFd`·`Native.apkState` …)가 쓴다.
+    pub fn apk(&self) -> Arc<ApkXfer> {
+        self.apk.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
