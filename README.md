@@ -93,6 +93,15 @@
 * **포커스 튕김 수정** — 한도를 저장해도 화면이 맨 밑으로 스크롤되지 않습니다
   (`fullScroll(FOCUS_DOWN)` 제거, 로그는 자기 스크롤 안에서만 `scrollTo`).
 
+**v2.0.6** 은 화면 위쪽 제목 옆에 **현재 앱 버전 배지**를 붙였습니다.
+
+* `RustUsbNet` 제목 오른쪽에 `v2.0.6` 이 둥근 배지(`CARD` 배경 · `LINE` 테두리 · `DIM` 글자,
+  11sp 굵게)로 은은하게 붙습니다 — 폰에 어느 버전이 깔렸는지 스크린샷 한 장으로 확인됩니다.
+* 값은 `PackageManager.getPackageInfo(...).versionName` 을 그때그때 읽습니다. 버전을 올려
+  `build.sh`/매니페스트만 바꾸면 배지도 **자동으로 따라갑니다**.
+* 패키지 정보를 못 읽는 예외 상황에서는 코어 버전(`Native.version()`, `2_00_06` → `v2.0.6`)
+  으로 대신 채웁니다.
+
 ## 어떻게 동작하나
 
 ### 1) USB 인터넷 (v1.0.3 그대로)
@@ -201,7 +210,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.5.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.6.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 

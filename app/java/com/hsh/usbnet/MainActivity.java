@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -303,8 +304,20 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(BG);
         root.setPadding(dp(16), dp(16), dp(16), dp(8));
 
+        // 제목 옆에 앱 버전 배지 — versionName 을 그때그때 읽으므로 버전을 올리면 자동으로 따라간다.
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = textView("RustUsbNet", 24, TEXT, true);
-        root.addView(title);
+        titleRow.addView(title);
+        TextView versionBadge = textView(versionLabel(), 11, DIM, true);
+        versionBadge.setPadding(dp(7), dp(3), dp(7), dp(3));
+        versionBadge.setBackground(roundRect(CARD, dp(20), LINE));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        badgeLp.setMargins(dp(8), dp(2), 0, 0);
+        titleRow.addView(versionBadge, badgeLp);
+        root.addView(titleRow);
 
         TextView sub = textView("USB-C 인터넷 공유 + 고른 앱만 모바일 데이터", 12, DIM, false);
         sub.setPadding(0, dp(2), 0, dp(10));
@@ -2016,6 +2029,33 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(l, t, r, b);
         return lp;
+    }
+
+    /** 화면에 붙일 앱 버전 — `PackageManager` 의 `versionName` 을 읽어 `v2.0.6` 형태로 만든다. */
+    private String versionLabel() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null && info.versionName != null && info.versionName.length() > 0) {
+                String name = info.versionName.trim();
+                return name.startsWith("v") ? name : "v" + name;
+            }
+        } catch (Exception e) {
+            // 패키지 정보를 못 읽으면 아래 대체 경로로 넘어간다.
+        }
+        // 마지막 대체 — 코어 버전(Native.version())에서 만든다. 2_00_06 → v2.0.6.
+        try {
+            return "v" + crate_version_text(Native.version());
+        } catch (Throwable t) {
+            return "v?";
+        }
+    }
+
+    /** 코어 숫자 버전(20006)을 `2.0.6` 으로. */
+    private static String crate_version_text(int v) {
+        if (v <= 0) {
+            return "?";
+        }
+        return (v / 10_000) + "." + ((v / 100) % 100) + "." + (v % 100);
     }
 
     private TextView textView(String s, float size, int color, boolean bold) {
