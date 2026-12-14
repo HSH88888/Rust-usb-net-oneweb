@@ -4,45 +4,108 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.hardware.usb.UsbManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.system.OsConstants;
+
+import java.util.List;
 
 /**
- * 터널을 유지하는 포그라운드 서비스.
+ * USB 인터넷 터널과 데이터 차단을 **하나의 서비스, 하나의 VPN 상태머신**으로 유지한다.
  *
- * <p>클라이언트(인터넷 받기) 역할일 때는 {@link VpnService} 로 TUN 을 열어 fd 를 Rust 코어에
- * 넘기고, 서버(인터넷 주기) 역할일 때는 VPN 없이 USB 중계만 한다. 두 경우 모두 같은
- * {@link UsbLink} 가 USB-C 파이프를 만든다.</p>
+ * <p>안드로이드는 VPN 을 한 번에 하나만 허용하므로 두 기능이 각자 VpnService 를 열면 서로
+ * 빼앗는다. 그래서 이 서비스가 지금 VPN 을 무엇으로 열어야 하는지 스스로 정한다.</p>
+ *
+ * <ul>
+ *   <li><b>USB 인터넷 받기(클라이언트)</b>: VPN 은 USB-C 터널(`0.0.0.0/0` → Rust 코어).
+ *       이때 회선 변화 콜백은 절대 이 VPN 을 건드리지 않는다(가드).</li>
+ *   <li><b>데이터 차단</b>: VPN 은 블랙홀. 허용 앱은 `addDisallowedApplication` 으로 VPN 밖에서
+ *       통신하고, 나머지 앱의 패킷은 TUN 으로 들어와 Rust 드레인이 그대로 버린다.</li>
+ *   <li><b>USB 중지·케이블 끊김</b>: 같은 서비스 안에서 곧바로 블랙홀로 내려가 모바일 데이터
+ *       누수를 막는다(차단이 켜져 있고 모바일·한도 초과일 때).</li>
+ *   <li><b>와이파이</b>: 차단 VPN 을 자동으로 풀고, 모바일로 돌아오면 다시 켠다.</li>
+ * </ul>
+ *
+ * <p>판단 자체는 Rust 코어(`Native.decide`)가 한다 — 화면·로그·테스트가 같은 규칙을 본다.</p>
  */
 public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     public static final String ACTION_START = "com.hsh.usbnet.START";
     public static final String ACTION_STOP = "com.hsh.usbnet.STOP";
+    /** 설정(차단 스위치·허용 앱·한도)이 바뀌었을 때 즉시 반영. */
+    public static final String ACTION_GUARD = "com.hsh.usbnet.GUARD";
     public static final String EXTRA_ROLE = "role";
 
     public static final int ROLE_SERVER = 0;
     public static final int ROLE_CLIENT = 1;
 
+    /** 판단 입력으로 넘기는 세션 상태 — Rust `Session` 과 값이 같다. */
+    public static final int SESSION_IDLE = 0;
+    public static final int SESSION_USB_SERVER = 1;
+    public static final int SESSION_USB_CLIENT = 2;
+
+    // VPN 이 지금 무엇으로 열려 있는지(서비스 내부).
+    private static final int VPN_NONE = 0;
+    private static final int VPN_USB = 1;
+    private static final int VPN_BLOCK = 2;
+
     private static final String CHANNEL = "usbnet";
     private static final int NOTIF_ID = 4661;
 
-    /** 화면이 읽는 상태(같은 프로세스). */
+    /** USB 가 끊긴 채 이만큼 지나면 차단 VPN 으로 내려간다(그 전엔 자동 재연결을 기다린다). */
+    private static final long USB_GRACE_MS = 12_000L;
+    /** 한도 확인 주기. */
+    private static final long CAP_TICK_MS = 20_000L;
+
+    // --- 화면이 읽는 상태(같은 프로세스) ------------------------------------
+
     public static volatile boolean running = false;
     public static volatile int mode = -1;
     public static volatile String usbStatus = "미연결";
     public static volatile String lastError = "";
 
-    /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로(같은 프로세스). */
+    /** 차단 스위치(사용자가 켜 둔 값) — 서비스가 다시 읽어 갱신한다. */
+    public static volatile boolean guardOn = false;
+    /** 차단 VPN 이 실제로 살아 있는가. */
+    public static volatile boolean guardActive = false;
+    /** 판단 사유(Guard.REASON_*). */
+    public static volatile int guardReason = Guard.REASON_IDLE;
+    public static volatile String guardStatus = "차단 꺼짐";
+    public static volatile int allowCount = 0;
+    public static volatile int systemAllowCount = 0;
+    public static volatile String networkLabel = "연결 없음";
+    public static volatile long capBytes = 0;
+    public static volatile long todayBytes = 0;
+    public static volatile int capLevel = Guard.LEVEL_UNSET;
+    public static volatile boolean usagePermission = false;
+    /** 케이블이 다시 붙으면 인터넷 받기를 자동으로 다시 시작할지. */
+    public static volatile boolean restoreClient = false;
+
     private static volatile UsbNetService instance;
 
     private UsbLink link;
     private ParcelFileDescriptor vpn;
+    private int vpnKind = VPN_NONE;
+    /** 이 VPN 을 무엇을 빼고 만들었는지(정렬된 패키지 목록). */
+    private String establishedFor = "";
     private int role = ROLE_SERVER;
+    /** USB VPN 을 잠시 내려 차단 VPN 이 대신하고 있는가. */
+    private boolean usbVpnSuspended = false;
 
-    /** 액티비티에서 터널에 "USB 를 다시 찾아라"고 전달한다. */
+    private Handler main;
+    private ConnectivityManager.NetworkCallback netCallback;
+    private boolean capTicking;
+
+    /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로. */
     public static void connectUsb() {
         UsbNetService s = instance;
         if (s != null && s.link != null) {
@@ -50,84 +113,170 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
     }
 
+    /** 액티비티가 설정을 바꾼 뒤 서비스를 깨워 반영시킨다. */
+    static void poke(Context ctx) {
+        Intent i = new Intent(ctx, UsbNetService.class);
+        i.setAction(ACTION_GUARD);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(i);
+            } else {
+                ctx.startService(i);
+            }
+        } catch (Exception e) {
+            AppLog.add("데이터 차단 반영 요청 실패: " + e);
+        }
+    }
+
+    // --- 생명주기 ----------------------------------------------------------
+
     @Override
     public void onCreate() {
         super.onCreate();
         instance = this;
+        main = new Handler(Looper.getMainLooper());
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL, "USB 인터넷 터널", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("USB-C 로 인터넷을 주고받는 동안 표시됩니다");
+                    CHANNEL, "USB 인터넷 · 데이터 차단", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("USB-C 로 인터넷을 주고받거나 데이터를 막는 동안 표시됩니다");
+            ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
         }
         startForeground(NOTIF_ID, buildNotification("대기 중"));
+        registerNetworkCallback();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
+        AppLog.add("서비스 요청: " + (action == null ? "(시스템 재시작)" : action));
+
         if (ACTION_STOP.equals(action)) {
-            shutdown("사용자가 중지했습니다");
-            stopSelf();
-            return START_NOT_STICKY;
+            stopUsb("사용자가 중지했습니다");
+            // 차단 스위치는 사용자가 켜 둔 값을 존중한다 — 중지 뒤에도 켜져 있으면 계속 막는다.
+            reapply("USB 중지");
+            maybeStop();
+            return START_STICKY;
         }
         if (ACTION_START.equals(action)) {
             int r = intent.getIntExtra(EXTRA_ROLE, ROLE_SERVER);
+            if (r == ROLE_CLIENT) {
+                restoreClient = false;
+            }
             AppLog.clear();
             AppLog.add(r == ROLE_CLIENT ? "인터넷 받기 모드를 시작합니다" : "인터넷 주기 모드를 시작합니다");
-            begin(r);
-            return START_NOT_STICKY;
+            beginUsb(r);
+            return START_STICKY;
+        }
+        if (ACTION_GUARD.equals(action)) {
+            reapply("설정 변경");
+            maybeStop();
+            return START_STICKY;
         }
         if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(action)) {
             AppLog.add("USB 액세서리 연결 — 터널을 엽니다");
             if (link != null) {
-                // 이미 도는 터널: 액세서리 스트림으로 바로 붙인다.
                 link.connect();
+            } else if (!running && restoreClient) {
+                // 케이블이 끊겨 차단 모드로 내려갔던 상태 — 다시 받기로 돌아간다.
+                AppLog.add("케이블이 다시 붙었습니다 — 인터넷 받기를 다시 시작합니다");
+                restoreClient = false;
+                beginUsb(ROLE_CLIENT);
             } else if (!running) {
                 AppLog.add("모드를 고르면 이 USB-C 연결로 바로 시작합니다");
-                updateNotification("USB-C 액세서리 연결됨 — 모드를 고르세요");
             }
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
-        // 시스템이 서비스를 다시 깨운 경우: 이미 실행 중이면 그대로 둔다.
+        // 시스템이 서비스를 다시 깨운 경우: 저장된 설정으로 차단 상태를 복원한다.
         if (!running) {
-            AppLog.add("서비스가 다시 시작되었습니다 — 모드를 선택하세요");
+            AppLog.add("서비스가 다시 시작되었습니다 — 저장된 설정으로 복원합니다");
         }
-        return START_NOT_STICKY;
+        reapply("설정 복원");
+        maybeStop();
+        return START_STICKY;
     }
 
-    private void begin(int newRole) {
-        shutdown("모드 전환");
+    @Override
+    public void onRevoke() {
+        AppLog.add("다른 앱이 VPN 을 가져갔습니다 — 터널과 차단을 닫습니다");
+        lastError = "다른 VPN 앱";
+        vpn = null;
+        vpnKind = VPN_NONE;
+        establishedFor = "";
+        guardActive = false;
+        if (link != null) {
+            link.stop();
+            link = null;
+        }
+        try {
+            Native.stop();
+            Native.stopBlackhole();
+        } catch (Throwable ignored) {
+            // 네이티브가 없어도 조용히 정리한다.
+        }
+        running = false;
+        mode = -1;
+        usbStatus = "미연결";
+        guardStatus = "다른 VPN 앱이 켜져 중지됨";
+        updateNotification();
+        super.onRevoke();
+    }
+
+    @Override
+    public void onDestroy() {
+        main.removeCallbacksAndMessages(null);
+        capTicking = false;
+        stopUsb(null);
+        closeVpn(null);
+        unregisterNetworkCallback();
+        instance = null;
+        super.onDestroy();
+    }
+
+    // --- USB 터널 ----------------------------------------------------------
+
+    private void beginUsb(int newRole) {
+        stopUsb(null);
         role = newRole;
         mode = newRole;
+        usbVpnSuspended = false;
 
         int tunFd = -1;
         if (newRole == ROLE_CLIENT) {
-            vpn = establishVpn();
+            closeVpn("USB 터널 준비");
+            vpn = establishUsbVpn();
             if (vpn == null) {
                 AppLog.add("VPN 을 열지 못했습니다 — 권한을 다시 확인하세요");
                 mode = -1;
-                updateNotification("VPN 열기 실패");
+                lastError = "VPN 열기 실패";
+                reapply("USB VPN 실패");
+                updateNotification();
                 return;
             }
+            vpnKind = VPN_USB;
+            establishedFor = "";
             tunFd = vpn.getFd();
             AppLog.add("VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1)");
+        } else if (vpnKind == VPN_USB) {
+            // 받기 → 주기 로 바꾼 경우에만 USB 터널 VPN 을 닫는다.
+            // 차단 VPN 은 그대로 두고 reapply 가 판단하게 한다(껐다 켜면 잠깐 뚫린다).
+            closeVpn("주기 모드");
         }
 
         link = new UsbLink(this, this);
         running = true;
-        // 액세서리로 이미 붙어 있으면 begin() 안에서 connect() 가 바로 잡는다.
         link.begin(newRole, tunFd);
         AppLog.add("연결 순서 — " + UsbLink.ORDER_STEP1 + " → " + UsbLink.ORDER_STEP2);
-        updateNotification((newRole == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중")
-                + " — " + UsbLink.ORDER_STEP2);
+        updateNotification();
+
+        reapply(newRole == ROLE_SERVER ? "주기 시작" : "USB 터널 시작");
     }
 
-    private ParcelFileDescriptor establishVpn() {
+    private ParcelFileDescriptor establishUsbVpn() {
         try {
             Builder b = new Builder();
-            b.setSession("RustUsbNet");
+            b.setSession("RustUsbNet USB 터널");
             b.addAddress("10.66.0.2", 24);
             b.addDnsServer("8.8.8.8");
             b.addDnsServer("1.1.1.1");
@@ -136,7 +285,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             b.setBlocking(false);
             try {
                 b.addDisallowedApplication(getPackageName());
-            } catch (Exception ignored) {
+            } catch (Exception e) {
                 AppLog.add("이 앱 자신은 VPN 에서 제외하지 못했습니다");
             }
             return b.establish();
@@ -146,7 +295,10 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
     }
 
-    private void shutdown(String why) {
+    /** USB 터널을 멈춘다. VPN 이 USB 것이면 함께 닫는다(차단 VPN 은 reapply 가 정한다). */
+    private void stopUsb(String why) {
+        main.removeCallbacks(usbGrace);
+        usbVpnSuspended = false;
         if (link != null) {
             link.stop();
             link = null;
@@ -154,36 +306,339 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         try {
             Native.stop();
         } catch (Throwable ignored) {
-            // 네이티브 라이브러리가 없어도 서비스는 조용히 정리한다.
+            // 네이티브 라이브러리가 없어도 조용히 정리한다.
+        }
+        boolean wasRunning = running;
+        running = false;
+        mode = -1;
+        usbStatus = "미연결";
+        if (vpnKind == VPN_USB) {
+            closeVpn(why);
+        }
+        if (wasRunning && why != null) {
+            AppLog.add("중지: " + why);
+        }
+        updateNotification();
+    }
+
+    // --- 데이터 차단 --------------------------------------------------------
+
+    /**
+     * 지금 열려 있어야 할 VPN 을 정하고 맞춘다.
+     *
+     * <p>회선 콜백·설정 변경·한도 확인·USB 상태 변화가 모두 이 한 곳으로 모인다.</p>
+     */
+    private void reapply(String why) {
+        GuardStore store = new GuardStore(this);
+        List<String> user = store.allowList();
+        List<String> system = EssentialServices.installed(this);
+        List<String> effective = Guard.effective(user, system);
+
+        int kind = Networks.currentKind(this);
+        networkLabel = Networks.label(kind);
+        usagePermission = Usage.hasAccess(this);
+        capBytes = store.capBytes();
+        boolean capOver = false;
+        if (capBytes > 0) {
+            todayBytes = Usage.todayMobileBytes(this);
+            if (usagePermission) {
+                capLevel = level(todayBytes, capBytes);
+                capOver = capLevel == Guard.LEVEL_EXCEEDED;
+            } else {
+                // 권한이 없으면 "오늘"이 아니라 부팅 후 누적값이라 한도 판정에 쓸 수 없다.
+                // 엉뚱하게 막아 버리지 않도록 자동 차단은 켜지 않고 숫자만 보여 준다.
+                capLevel = Guard.LEVEL_UNSET;
+            }
+        } else {
+            todayBytes = 0;
+            capLevel = Guard.LEVEL_UNSET;
+        }
+        if (capBytes > 0 && usagePermission && capOver) {
+            // 한도 초과로 막는 순간을 로그에 남긴다(나중에 왜 막혔는지 알 수 있게).
+            AppLog.add("오늘 사용량 " + Guard.bytes(todayBytes) + " — 일일 한도 "
+                    + Guard.bytes(capBytes) + " 초과, 자동 차단");
+        }
+
+        boolean enabled = store.enabled();
+        int packed = decide(session(), kind, enabled, capOver, effective.size());
+        int tunnel = Guard.tunnel(packed);
+        int reason = Guard.reason(packed);
+
+        guardOn = enabled;
+        guardReason = reason;
+        allowCount = user.size();
+        systemAllowCount = system.size();
+        guardStatus = Guard.reasonLabel(reason, user.size());
+
+        if (tunnel == Guard.TUNNEL_USB) {
+            // USB 터널이 VPN 을 쓰는 중 — 차단 VPN 이 끼어들면 인터넷이 끊긴다.
+            guardActive = false;
+            startCapTicker(enabled && capBytes > 0);
+            updateNotification();
+            AppLog.add("차단 상태(" + why + "): " + guardStatus);
+            return;
+        }
+
+        if (tunnel == Guard.TUNNEL_BLACKHOLE) {
+            boolean ok = startBlockVpn(effective, user.size(), system.size());
+            guardActive = ok;
+            if (!ok) {
+                guardStatus = "차단 VPN 을 열지 못했습니다";
+            }
+        } else {
+            if (vpnKind == VPN_BLOCK) {
+                closeVpn("차단 해제 — " + guardStatus);
+            }
+            guardActive = false;
+        }
+        startCapTicker(enabled && capBytes > 0);
+        updateNotification();
+        AppLog.add("차단 상태(" + why + "): " + guardStatus);
+    }
+
+    private boolean startBlockVpn(List<String> effective, int userCount, int systemCount) {
+        String key = Guard.key(effective);
+        if (vpnKind == VPN_BLOCK && key.equals(establishedFor)) {
+            applyUnderlyingNetworks();
+            return true;
+        }
+        closeVpn("차단 재구성");
+        Builder b = new Builder();
+        b.setSession("RustUsbNet 데이터 차단");
+        b.setMtu(1500);
+        b.setBlocking(false);
+        b.addAddress("10.111.222.1", 32);
+        b.addRoute("0.0.0.0", 0);
+        b.addAddress("fd00:1:fd00:1:fd00:1:fd00:1", 128);
+        b.addRoute("::", 0);
+        b.addDnsServer("1.1.1.1");
+        b.addDnsServer("8.8.8.8");
+        b.addDnsServer("2606:4700:4700::1111");
+        b.allowFamily(OsConstants.AF_INET);
+        b.allowFamily(OsConstants.AF_INET6);
+        if (Build.VERSION.SDK_INT >= 29) {
+            b.setMetered(false);
+        }
+
+        int ok = 0;
+        int failed = 0;
+        for (String pkg : effective) {
+            if (!Apps.isInstalled(this, pkg)) {
+                continue;
+            }
+            try {
+                b.addDisallowedApplication(pkg);
+                ok++;
+            } catch (Exception e) {
+                failed++;
+            }
+        }
+        // 이 앱 자신은 언제나 VPN 밖 — 중계·화면 트래픽이 TUN 으로 들어오면 안 된다.
+        try {
+            b.addDisallowedApplication(getPackageName());
+        } catch (Exception ignored) {
+            // 이미 들어 있으면 실패해도 그만이다.
+        }
+
+        ParcelFileDescriptor fd;
+        try {
+            fd = b.establish();
+        } catch (Exception e) {
+            AppLog.add("차단 VPN 설정 실패: " + e);
+            return false;
+        }
+        if (fd == null) {
+            AppLog.add("차단 VPN 을 열지 못했습니다 — 다른 VPN 앱이 켜져 있으면 끄고 다시 시도하세요");
+            return false;
+        }
+        vpn = fd;
+        vpnKind = VPN_BLOCK;
+        establishedFor = key;
+
+        int rc;
+        try {
+            rc = Native.startBlackhole(fd.getFd());
+        } catch (Throwable t) {
+            AppLog.add("차단 엔진(.so)을 불러오지 못했습니다: " + t);
+            rc = -1;
+        }
+        if (rc != 0) {
+            AppLog.add("차단 엔진 시작 실패 (code " + rc + ")");
+            closeVpn("엔진 실패");
+            return false;
+        }
+        applyUnderlyingNetworks();
+        guardActive = true;
+        AppLog.add("데이터 차단 VPN 열림 — 허용 앱 " + userCount + "개, 시스템 " + systemCount
+                + "개 제외 (실제로 뺀 것 " + ok + "개" + (failed > 0 ? ", 실패 " + failed + "개" : "") + ")");
+        return true;
+    }
+
+    private void closeVpn(String why) {
+        try {
+            Native.stopBlackhole();
+        } catch (Throwable ignored) {
+            // 네이티브가 없어도 그냥 닫는다.
         }
         if (vpn != null) {
             try {
                 vpn.close();
             } catch (Exception ignored) {
+                // 이미 닫혔다.
             }
-            vpn = null;
         }
-        running = false;
-        mode = -1;
-        usbStatus = "미연결";
+        vpn = null;
+        vpnKind = VPN_NONE;
+        establishedFor = "";
+        guardActive = false;
         if (why != null) {
-            AppLog.add("중지: " + why);
+            AppLog.add("VPN 닫기: " + why);
         }
-        updateNotification("중지됨");
     }
 
-    @Override
-    public void onRevoke() {
-        AppLog.add("다른 앱이 VPN 을 가져갔습니다 — 터널을 닫습니다");
-        shutdown("VPN 회수됨");
-        stopSelf();
+    /** 이 폰을 실제로 인터넷에 내보내는 회선을 VPN 에 알려 준다(삼성 One UI 에서 중요). */
+    // getAllNetworks() 는 API 31 에서 대체 표시가 붙었지만, VPN 회선을 빼고 실제 회선을
+    // 고르려면 지금도 이 방법뿐이다.
+    @SuppressWarnings("deprecation")
+    private void applyUnderlyingNetworks() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return;
+        }
+        Network underlying = null;
+        try {
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps == null
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                underlying = n;
+                break;
+            }
+        } catch (Exception ignored) {
+            return;
+        }
+        try {
+            setUnderlyingNetworks(underlying == null ? null : new Network[] {underlying});
+        } catch (Exception e) {
+            AppLog.add("setUnderlyingNetworks 실패: " + e);
+        }
     }
 
-    @Override
-    public void onDestroy() {
-        shutdown(null);
-        instance = null;
-        super.onDestroy();
+    private int session() {
+        if (!running) {
+            return SESSION_IDLE;
+        }
+        if (mode == ROLE_CLIENT) {
+            return usbVpnSuspended ? SESSION_IDLE : SESSION_USB_CLIENT;
+        }
+        return SESSION_USB_SERVER;
+    }
+
+    /** Rust 코어의 판단(없으면 같은 규칙의 자바 판). */
+    private int decide(int session, int kind, boolean enabled, boolean capOver, int allow) {
+        try {
+            return Native.decide(session, kind, enabled, capOver, allow);
+        } catch (Throwable t) {
+            return Guard.decide(session, kind, enabled, capOver, allow);
+        }
+    }
+
+    private int level(long used, long limit) {
+        try {
+            return Native.capLevel(used, limit);
+        } catch (Throwable t) {
+            return Guard.capLevel(used, limit);
+        }
+    }
+
+    // --- 한도 확인 ---------------------------------------------------------
+
+    private void startCapTicker(boolean need) {
+        if (need && !capTicking) {
+            capTicking = true;
+            main.postDelayed(capTick, CAP_TICK_MS);
+        } else if (!need) {
+            capTicking = false;
+            main.removeCallbacks(capTick);
+        }
+    }
+
+    private final Runnable capTick = new Runnable() {
+        @Override
+        public void run() {
+            GuardStore store = new GuardStore(UsbNetService.this);
+            if (!store.enabled() || store.capBytes() <= 0) {
+                capTicking = false;
+                return;
+            }
+            if (!(running && mode == ROLE_CLIENT)) {
+                reapply("한도 확인");
+            }
+            main.postDelayed(this, CAP_TICK_MS);
+        }
+    };
+
+    // --- 회선 감시 ---------------------------------------------------------
+
+    private void registerNetworkCallback() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return;
+        }
+        netCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                onNetworkChanged();
+            }
+
+            @Override
+            public void onLost(Network network) {
+                onNetworkChanged();
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                onNetworkChanged();
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(netCallback);
+        } catch (Exception e) {
+            AppLog.add("회선 감시 등록 실패: " + e);
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null || netCallback == null) {
+            return;
+        }
+        try {
+            cm.unregisterNetworkCallback(netCallback);
+        } catch (Exception ignored) {
+            // 이미 해제됐다.
+        }
+        netCallback = null;
+    }
+
+    private void onNetworkChanged() {
+        if (main == null) {
+            return;
+        }
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                // 가드: USB 터널이 VPN 을 쓰는 중이면 회선 변화가 절대 그 VPN 을 빼앗지 않는다.
+                if (running && mode == ROLE_CLIENT && !usbVpnSuspended) {
+                    networkLabel = Networks.label(Networks.currentKind(UsbNetService.this));
+                    return;
+                }
+                reapply("회선 변화");
+            }
+        });
     }
 
     // --- UsbLink.Listener -------------------------------------------------
@@ -191,20 +646,53 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     @Override
     public void onUsbUp(String how) {
         usbStatus = how;
-        updateNotification(how);
+        main.removeCallbacks(usbGrace);
+        updateNotification();
     }
 
     @Override
     public void onUsbDown(String reason) {
         usbStatus = "미연결";
         lastError = reason;
+        updateNotification();
         // 케이블은 그대로인데 끊긴 경우 UsbLink 가 1초 뒤 스스로 다시 붙는다.
-        updateNotification("USB 연결 끊김 — 자동 재연결 중 · " + UsbLink.ORDER_STEP2);
+        // 그동안 USB VPN 이 그대로 있으면 모바일 데이터로 새지 않는다. 다만 12초 넘게
+        // 붙지 못하면 차단이 켜져 있을 때 블랙홀로 내려가 허용 앱이라도 쓰게 한다.
+        if (!running || mode != ROLE_CLIENT) {
+            return;
+        }
+        main.removeCallbacks(usbGrace);
+        main.postDelayed(usbGrace, USB_GRACE_MS);
     }
+
+    /** 케이블이 12초 넘게 붙지 못했을 때 — 받기를 접고 차단으로 내려간다. */
+    private final Runnable usbGrace = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || mode != ROLE_CLIENT || !"미연결".equals(usbStatus)) {
+                return;
+            }
+            AppLog.add("USB 연결이 12초째 없습니다 — 차단 모드로 내려갑니다");
+            restoreClient = true;
+            stopUsb("USB 연결 끊김");
+            reapply("USB 연결 끊김");
+        }
+    };
 
     @Override
     public void onNote(String line) {
         // AppLog 는 UsbLink 가 직접 채운다.
+    }
+
+    private boolean idle() {
+        return !running && !new GuardStore(this).enabled() && vpnKind == VPN_NONE;
+    }
+
+    private void maybeStop() {
+        if (idle()) {
+            AppLog.add("할 일이 없어 서비스를 닫습니다");
+            stopSelf();
+        }
     }
 
     // --- 알림 --------------------------------------------------------------
@@ -218,7 +706,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, flags);
         Notification.Builder b = new Notification.Builder(this, CHANNEL);
-        b.setContentTitle("USB 인터넷")
+        b.setContentTitle("RustUsbNet")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setContentIntent(pi)
@@ -227,7 +715,19 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         return b.build();
     }
 
-    private void updateNotification(String text) {
+    private void updateNotification() {
+        String text;
+        if (running) {
+            text = (mode == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중")
+                    + " · " + usbStatus
+                    + (guardActive ? " · 데이터 차단" : "");
+        } else if (guardActive) {
+            text = guardStatus;
+        } else if (guardOn) {
+            text = guardStatus;
+        } else {
+            text = "대기 중";
+        }
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(text));

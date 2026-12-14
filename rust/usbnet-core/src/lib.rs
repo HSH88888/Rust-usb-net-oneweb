@@ -8,11 +8,15 @@
 //! * [`frame`] — USB 바이트 스트림 위의 길이/타입/세션/CRC 프레이밍
 //! * [`ipv4`] [`tcpseg`] [`udpseg`] [`icmpv4`] — 체크섬을 직접 다루는 패킷 계층
 //! * [`client`] — 인터넷을 받는 폰: TUN 패킷 ↔ 경량 사용자 공간 TCP/UDP 스택 ↔ 프레임
+//! * [`blackhole`] — 데이터 차단 VPN 의 TUN 패킷을 그대로 버리는 드레인
+//! * [`firewall`] — 차단/해제 판단 규칙과 일일 한도 계산(순수 로직)
 //! * [`server`] — 인터넷을 주는 폰: 프레임 ↔ 실제 `std::net` 소켓 중계
 //! * [`native`] — 안드로이드 접착제(JNI 진입점 + fd 읽기/쓰기 스레드)
 
+pub mod blackhole;
 pub mod client;
 pub mod crc;
+pub mod firewall;
 pub mod frame;
 pub mod icmpv4;
 pub mod ipv4;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# RustUsbNet — 순수 Rust USB-C 인터넷 공유 앱 빌드 (Gradle 없이)
+# RustUsbNet — 순수 Rust USB-C 인터넷 공유 + 데이터 차단 앱 빌드 (Gradle 없이)
 #
 #   sh build.sh              # Rust + Java + APK
 #   sh build.sh --no-rust    # 캐시된 .so 재사용
@@ -18,8 +18,8 @@ JDK=${JAVA_HOME:-/workspace/toolchain/jdk17}
 CARGO_BIN=${CARGO_HOME:-/workspace/.cargo}/bin
 NDK_LD="$SDK/ndk/aarch64-linux-android26-clang.sh"
 
-VERSION=1.0.3
-VCODE=4
+VERSION=2.0.0
+VCODE=6
 KS=${KS:-$ROOT/usbnet.jks}
 KS_PASS=${KS_PASS:-usbnet2026}
 KS_ALIAS=${KS_ALIAS:-usbnet}

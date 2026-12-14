@@ -387,6 +387,48 @@ fn tcp_bulk_transfer_is_not_truncated() {
     assert_eq!(got, payload);
 }
 
+/// 연결 직후 대량 전송이 **순서대로** 도착해야 한다.
+///
+/// 예전 구조에서는 앱 데이터(TUN 쪽 스레드)와 `TCP_OPEN_OK`(USB 쪽 스레드)가 각자
+/// 상태 잠금을 풀고 나서 내보내서 순서가 뒤집혔고, 40KB 중 일부가 뒤섞였다(재현율 약 12%).
+/// 이제는 상태를 바꾼 잠금 안에서 순서대로 쌓고 그대로 내보내므로 뒤집히지 않는다.
+/// 한 번이 아니라 여러 번 돌려 그 경합을 잡는다.
+#[test]
+fn tcp_burst_at_connect_keeps_order() {
+    for round in 0..16u16 {
+        let (port, _srv) = tcp_echo_server();
+        let h = Harness::new();
+        let mut app = AppTcp::new(42_000 + round, [127, 0, 0, 1], port);
+        app.seq = 90_000;
+
+        h.send_packet(app.packet(tcpseg::SYN, &[]));
+        let synack = h.wait_tcp(app.local_port, app.remote_port);
+        app.ack = synack.seq.wrapping_add(1);
+        app.seq = app.seq.wrapping_add(1);
+        h.send_packet(app.packet(tcpseg::ACK, &[]));
+
+        let payload: Vec<u8> = (0..24_000u32).map(|i| (i % 251) as u8).collect();
+        for chunk in payload.chunks(1_200) {
+            h.send_packet(app.packet(tcpseg::ACK | tcpseg::PSH, chunk));
+            app.seq = app.seq.wrapping_add(chunk.len() as u32);
+        }
+
+        let mut got = Vec::new();
+        let mut guard = 0;
+        while got.len() < payload.len() && guard < 400 {
+            guard += 1;
+            let seg = h.wait_tcp(app.local_port, app.remote_port);
+            got.extend_from_slice(&seg.payload);
+            app.ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+        }
+        assert_eq!(
+            got, payload,
+            "round {round}: 연결 직후 데이터가 순서대로 와야 한다 (log: {})",
+            h.log.joined()
+        );
+    }
+}
+
 #[test]
 fn tcp_connect_failure_sends_rst() {
     // 아무도 듣지 않는 포트

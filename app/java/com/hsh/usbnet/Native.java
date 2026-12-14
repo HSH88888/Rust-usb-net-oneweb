@@ -1,6 +1,6 @@
 package com.hsh.usbnet;
 
-/** Rust 코어(`libusbnet.so`)와 자바 사이의 다리. fd 와 숫자만 주고받는다. */
+/** Rust 코어(`libusbnet.so`)와 자바 사이의 다리. fd 와 숫자·패킷 목록만 주고받는다. */
 public final class Native {
     static {
         System.loadLibrary("usbnet");
@@ -32,5 +32,32 @@ public final class Native {
 
     public static native long udpOpen();
 
+    /** 코어 버전(2.0.0 → 20000). */
     public static native int version();
+
+    // --- 데이터 차단 -------------------------------------------------------
+
+    /** 차단 VPN 의 TUN fd 로 블랙홀 드레인을 시작한다. 0 = 성공. */
+    public static native int startBlackhole(int tun);
+
+    /** 드레인을 멈춘다(fd 는 네이티브가 닫는다). */
+    public static native int stopBlackhole();
+
+    /** 지금까지 버린 패킷 수. */
+    public static native long blackholePackets();
+
+    /** 지금까지 버린 바이트 수. */
+    public static native long blackholeBytes();
+
+    /**
+     * VPN 모드를 판단한다 — (터널 | 사유 &lt;&lt; 8).
+     *
+     * @param session   0 = 없음, 1 = USB 주기, 2 = USB 받기
+     * @param kind      0 = 연결 없음, 1 = 와이파이, 2 = 모바일, 3 = 기타
+     */
+    public static native int decide(int session, int kind, boolean enabled, boolean capExceeded,
+            int allowlist);
+
+    /** 오늘 사용량·일일 한도 단계(0 없음, 1 여유, 2 주의, 3 거의 다 씀, 4 초과). */
+    public static native int capLevel(long used, long limit);
 }

@@ -113,6 +113,12 @@ struct FlowView {
     remote_port: u16,
 }
 
+/// 내보낼 것 한 개 — TUN 패킷이거나 USB 프레임.
+enum Out {
+    Packet(Vec<u8>),
+    Frame(Frame),
+}
+
 struct State {
     tcp: HashMap<u16, TcpFlow>,
     tcp_session: HashMap<u32, u16>,
@@ -122,10 +128,29 @@ struct State {
     rng: Rng,
     ip_id: u16,
     last_ping: Instant,
+    /// 순서대로 내보낼 것들. 상태를 바꾼 그 잠금 안에서 쌓으므로 **바꾼 순서 = 내보내는 순서**다.
+    out: VecDeque<Out>,
+}
+
+impl State {
+    fn queue(&mut self, pkts: Vec<Vec<u8>>, frames: Vec<Frame>) {
+        for pkt in pkts {
+            self.out.push_back(Out::Packet(pkt));
+        }
+        for f in frames {
+            self.out.push_back(Out::Frame(f));
+        }
+    }
+
+    fn take_out(&mut self) -> VecDeque<Out> {
+        std::mem::take(&mut self.out)
+    }
 }
 
 pub struct Client {
     inner: Mutex<State>,
+    /// 내보내는 순서를 하나로 만드는 잠금 — 상태 잠금과 순서가 겹치지 않게 따로 둔다.
+    emit: Mutex<()>,
     tun: Arc<dyn TunSink>,
     link: Arc<LinkWriter>,
     stats: Arc<Stats>,
@@ -151,7 +176,9 @@ impl Client {
                 rng: Rng::seeded(),
                 ip_id: 1,
                 last_ping: Instant::now(),
+                out: VecDeque::new(),
             }),
+            emit: Mutex::new(()),
             tun,
             link,
             stats,
@@ -174,8 +201,11 @@ impl Client {
         {
             let Ok(mut st) = self.inner.lock() else { return };
             handle_tun(&mut st, &self.cfg, self.log.as_ref(), &self.stats, pkt, &mut out_p, &mut out_f);
+            // 상태를 바꾼 잠금 안에서 쌓는다 — 두 스레드(USB 쪽 / TUN 쪽)가 만든 순서가
+            // 내보내는 순서와 어긋나면 앱이 받는 TCP 데이터가 뒤섞인다.
+            st.queue(out_p, out_f);
         }
-        self.flush(out_p, out_f);
+        self.drain();
     }
 
     /// USB 에서 받은 프레임 하나를 처리한다.
@@ -185,8 +215,9 @@ impl Client {
         {
             let Ok(mut st) = self.inner.lock() else { return };
             handle_frame(&mut st, &self.cfg, self.log.as_ref(), &self.stats, f, &mut out_p, &mut out_f);
+            st.queue(out_p, out_f);
         }
-        self.flush(out_p, out_f);
+        self.drain();
     }
 
     /// 1초에 한 번: 멈춘 흐름 정리, 5초마다 PING.
@@ -247,8 +278,9 @@ impl Client {
                 st.last_ping = now;
                 out_f.push(Frame::new(msg::PING, 0, &frame::ping_payload(crate::util::now_ms())));
             }
+            st.queue(out_p, out_f);
         }
-        self.flush(out_p, out_f);
+        self.drain();
     }
 
     pub fn flow_count(&self) -> usize {
@@ -258,24 +290,40 @@ impl Client {
             .unwrap_or(0)
     }
 
-    fn flush(&self, pkts: Vec<Vec<u8>>, frames: Vec<Frame>) {
-        for pkt in pkts {
-            match self.tun.write_packet(&pkt) {
-                Ok(()) => {
-                    self.stats.tun_tx_pkts.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    self.log.line(&format!("TUN 쓰기 실패: {e}"));
-                    self.stats.link.store(LINK_ERROR, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-        for f in frames {
-            if let Err(e) = self.link.send_frame(&f) {
-                self.log.line(&format!("USB 쓰기 실패: {e}"));
-                self.stats.link.store(LINK_ERROR, Ordering::Relaxed);
+    /// 쌓인 것을 **쌓인 순서대로** 내보낸다.
+    ///
+    /// 내보내는 일은 한 번에 한 스레드만 한다(emit 잠금). 다른 스레드는 상태 잠금만 잡고
+    /// 쌓아 두므로, TUN 쓰기가 느려도 USB 프레임 처리가 막히지 않는다.
+    fn drain(&self) {
+        let Ok(_emit) = self.emit.lock() else { return };
+        loop {
+            let items = {
+                let Ok(mut st) = self.inner.lock() else { return };
+                st.take_out()
+            };
+            if items.is_empty() {
                 return;
+            }
+            for item in items {
+                match item {
+                    Out::Packet(pkt) => match self.tun.write_packet(&pkt) {
+                        Ok(()) => {
+                            self.stats.tun_tx_pkts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            self.log.line(&format!("TUN 쓰기 실패: {e}"));
+                            self.stats.link.store(LINK_ERROR, Ordering::Relaxed);
+                            return;
+                        }
+                    },
+                    Out::Frame(f) => {
+                        if let Err(e) = self.link.send_frame(&f) {
+                            self.log.line(&format!("USB 쓰기 실패: {e}"));
+                            self.stats.link.store(LINK_ERROR, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
             }
         }
     }
