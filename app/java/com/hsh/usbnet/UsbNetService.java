@@ -324,6 +324,12 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             b.addRoute("0.0.0.0", 0);
             b.setMtu(1500);
             b.setBlocking(false);
+            if (Build.VERSION.SDK_INT >= 29) {
+                // **무제한(unmetered) 회선**으로 알린다. 이 표시가 없으면 안드로이드·유튜브·플레이스토어가
+                // 이 VPN 을 "데이터를 아껴야 하는 회선"으로 보고 저화질로 떨어뜨리거나 내려받기를 미루고,
+                // 오프라인으로 취급하는 앱도 있다(USB 케이블로 넘겨받은 회선은 한도가 없다).
+                b.setMetered(false);
+            }
             try {
                 b.addDisallowedApplication(getPackageName());
             } catch (Exception e) {
@@ -583,6 +589,23 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     // 고르려면 지금도 이 방법뿐이다.
     @SuppressWarnings("deprecation")
     private void applyUnderlyingNetworks() {
+        if (vpnKind == VPN_USB) {
+            // **USB 터널은 물리 회선을 underlying 으로 두지 않는다(빈 배열).**
+            //
+            // 예전에는 와이파이/모바일이 꺼져 있으면 underlying == null 이 되어
+            // setUnderlyingNetworks(null) 이 불렸다. null 은 "시스템이 알아서 정한다"라서 안드로이드는
+            // 이 VPN 을 다른 회선 위에 얹힌 것으로 보고, 그 회선이 없으니 인터넷 검증
+            // (NET_CAPABILITY_VALIDATED)을 통과시키지 못했다 — 그래서 유튜브·크롬이 "연결되지 않음"
+            // 으로 떴다. 빈 배열은 "이 VPN 은 자기 회선을 스스로 갖는다"는 뜻이라, 안드로이드가
+            // USB 터널을 통해 직접 generate_204 검증을 돌려 온라인(VALIDATED)으로 넘어간다.
+            // (차단 VPN 은 아래처럼 실제 회선을 그대로 underlying 으로 둔다.)
+            try {
+                setUnderlyingNetworks(new Network[0]);
+            } catch (Exception e) {
+                AppLog.add("setUnderlyingNetworks 실패: " + e);
+            }
+            return;
+        }
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
             return;
@@ -751,7 +774,13 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         vpnKind = VPN_USB;
         establishedFor = "";
         usbVpnSuspended = false;
-        AppLog.add("USB 연결 확인 — VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1)");
+        // 이 VPN 은 USB 터널이 회선이다 — 물리 네트워크를 underlying 으로 물리지 않는다(빈 배열).
+        // 이 한 줄이 없으면 와이파이/모바일이 꺼진 상태에서 안드로이드가 인터넷 검증을 못 해
+        // 유튜브 등이 "연결되지 않음"으로 뜬다(v2.0.8 까지).
+        applyUnderlyingNetworks();
+        AppLog.add("USB 연결 확인 — VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1, "
+                + (Build.VERSION.SDK_INT >= 29 ? "무제한 회선" : "미터드 기본값")
+                + ", 물리 회선 미사용)");
         return vpn.getFd();
     }
 

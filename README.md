@@ -146,6 +146,23 @@
   넘지 않는지, 미뤄 둔 FIN 이 데이터 뒤에 나가는지, 2MB 크레딧에서 실제로 멈췄다가 재개하는지
   (6MB 전송) 확인합니다(총 **112개**).
 
+**v2.0.9** 는 **USB VPN 을 켜면 안드로이드·유튜브가 "오프라인(연결되지 않음)"으로 뜨던 문제**를 고쳤습니다.
+
+* **underlying 을 빈 배열로** — USB 터널 VPN 을 열 때 `setUnderlyingNetworks(new Network[0])` 를
+  부릅니다. 예전에는 와이파이/모바일이 꺼져 있으면 `underlying == null` 이 되어
+  `setUnderlyingNetworks(null)` 이 불렸고, `null` 은 "시스템이 알아서 정한다"라서 안드로이드는 이 VPN 을
+  다른 회선 위에 얹힌 것으로 봤습니다. 그 회선이 없으니 인터넷 검증(`NET_CAPABILITY_VALIDATED`)을
+  통과하지 못해 유튜브·크롬이 **"연결되지 않음"** 으로 떴습니다. 빈 배열은 "이 VPN 은 자기 회선을
+  스스로 갖는다"는 뜻이라, 안드로이드가 **USB 터널을 통해 직접 `generate_204` 검증**을 돌려
+  온라인(VALIDATED) 상태로 넘어갑니다. 이 처리는 `onUsbLinkReady()`(VPN 을 연 직후)와
+  `applyUnderlyingNetworks()` 양쪽에 들어갔습니다.
+* **차단 VPN 은 그대로** — `vpnKind == VPN_BLOCK` 일 때는 예전처럼 실제 물리 회선을 `underlying` 으로
+  유지합니다(차단은 회선 위에서 도는 VPN 이 맞습니다).
+* **무제한 회선 표시** — `establishUsbVpn()` 에 `if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);`.
+  USB 로 넘겨받은 회선은 한도가 없는데, 이 표시가 없으면 유튜브·플레이스토어가 **데이터 절약/오프라인**
+  회선으로 보고 저화질로 떨어뜨리거나 내려받기를 미룹니다.
+* **테스트** — 자바 쪽 수정이라 Rust 테스트는 그대로 **112개 통과**, `javac -Xlint:all -Werror` 경고 0.
+
 ## 어떻게 동작하나
 
 ### 1) USB 인터넷 (v1.0.3 그대로)
@@ -175,6 +192,8 @@
 4. **주는 폰(서버)** — `MSG_TCP_OPEN` 을 받으면 실제 인터넷에 연결해 양방향 복사, UDP 는 세션마다 중계합니다.
    **v2.0.2**: 세션마다 256KB 크레딧을 두고, 받는 폰이 돌려준 만큼만 `TCP_DATA` 를 보냅니다(모자라면 대기).
    **v2.0.8**: 받는 폰이 v2.0.8 이상이면 그 크레딧을 **2MB** 로 넓힙니다(구버전 상대는 256KB 그대로).
+   **v2.0.9**: VPN 을 "물리 회선 위"가 아니라 **자기 USB 터널을 가진 회선**(underlying 빈 배열)으로
+   알리고 무제한(`setMetered(false)`)으로 표시해, 안드로이드가 온라인으로 검증합니다.
 
 ### 2) 데이터 차단 (한앱 데이터 통합)
 
@@ -265,7 +284,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.8.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.9.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 
