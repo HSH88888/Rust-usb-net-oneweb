@@ -29,14 +29,16 @@ import java.util.List;
  *
  * <ul>
  *   <li><b>USB 인터넷 받기(클라이언트)</b>: VPN 은 USB-C 터널(`0.0.0.0/0` → Rust 코어).
- *       이때 회선 변화 콜백은 절대 이 VPN 을 건드리지 않는다(가드).</li>
+ *       이때 회선 변화 콜백은 절대 이 VPN 을 건드리지 않는다(가드).
+ *       **VPN 은 USB 핸드셰이크가 끝난 뒤에만 연다** — 버튼을 누르고 케이블을 기다리는
+ *       동안에는 이 폰의 와이파이/LTE 가 그대로 동작한다(v2.0.5).</li>
  *   <li><b>데이터 차단</b>: VPN 은 블랙홀. 허용 앱은 `addDisallowedApplication` 으로 VPN 밖에서
  *       통신하고, 나머지 앱의 패킷은 TUN 으로 들어와 Rust 드레인이 그대로 버린다.</li>
  *   <li><b>USB 인터넷 주기(서버)</b>: 주는 폰은 VPN 을 쓰지 않는다(중계는 `std::net`). 차단
  *       VPN 이 켜져 있으면(특히 한도 초과) USB 공유에 간섭하므로 주는 동안은 내리고,
  *       주기를 멈추면 `reapply` 가 스스로 다시 켠다.</li>
- *   <li><b>USB 중지·케이블 끊김</b>: 같은 서비스 안에서 곧바로 블랙홀로 내려가 모바일 데이터
- *       누수를 막는다(차단이 켜져 있고 모바일·한도 초과일 때).</li>
+ *   <li><b>USB 중지·케이블 끊김</b>: USB VPN 을 즉시 닫아 폰을 원래 와이파이/LTE 로 돌려준다.
+ *       차단 스위치가 켜져 있으면 데이터 차단 규칙대로 다시 판단한다.</li>
  *   <li><b>와이파이</b>: 차단 VPN 을 자동으로 풀고, 모바일로 돌아오면 다시 켠다.</li>
  * </ul>
  *
@@ -66,17 +68,6 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private static final String CHANNEL = "usbnet";
     private static final int NOTIF_ID = 4661;
 
-    /** USB 가 끊긴 채 이만큼 지나면 차단 VPN 으로 내려간다(그 전엔 자동 재연결을 기다린다). */
-    private static final long USB_GRACE_MS = 12_000L;
-    /**
-     * 이번 세션에서 USB 가 **한 번도 붙기 전**에 기다리는 시간.
-     *
-     * <p>처음 연결할 때는 권한 창이 뜨고 AOA 재열거가 일어나며 액세서리가 잠깐 분리됐다 붙는다.
-     * 그 사이에 12초짜리 시계가 돌면 기기를 찾기도 전에 "차단 모드"로 내려가 버린다.</p>
-     */
-    private static final long USB_GRACE_FIRST_MS = 30_000L;
-    /** 재탐색이 도는 동안 차단 전환을 미룰 수 있는 최대 횟수(무한정 미루지 않는다). */
-    private static final int USB_GRACE_DEFER_MAX = 3;
     /** 한도 확인 주기. */
     private static final long CAP_TICK_MS = 20_000L;
 
@@ -125,10 +116,6 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     /** 한도 초과를 이미 로그에 남겼는가 — 넘는 순간 한 번만. */
     private boolean capOverLogged = false;
     private boolean capTicking;
-    /** 이번 USB 세션에서 한 번이라도 붙은 적이 있는가 — 첫 연결 전에는 더 오래 기다린다. */
-    private boolean usbEverConnected = false;
-    /** 재탐색 때문에 차단 전환을 미룬 횟수. */
-    private int usbGraceDefers = 0;
 
     /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로. */
     public static void connectUsb() {
@@ -266,25 +253,15 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         role = newRole;
         mode = newRole;
         usbVpnSuspended = false;
-        usbEverConnected = false;
-        usbGraceDefers = 0;
 
         int tunFd = -1;
         if (newRole == ROLE_CLIENT) {
-            closeVpn("USB 터널 준비");
-            vpn = establishUsbVpn();
-            if (vpn == null) {
-                AppLog.add("VPN 을 열지 못했습니다 — 권한을 다시 확인하세요");
-                mode = -1;
-                lastError = "VPN 열기 실패";
-                reapply("USB VPN 실패");
-                updateNotification();
-                return;
-            }
-            vpnKind = VPN_USB;
-            establishedFor = "";
-            tunFd = vpn.getFd();
-            AppLog.add("VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1)");
+            // **지연 오픈**: 여기서 VPN 을 열지 않는다. 케이블을 기다리는 동안 0.0.0.0/0 을
+            // 가로채면 폰의 와이파이·인터넷이 통째로 먹통이 된다. USB 핸드셰이크가 끝나
+            // UsbLink 가 onUsbLinkReady 를 부르는 순간에만 establishUsbVpn() 으로 연다.
+            usbVpnSuspended = true;
+            AppLog.add("인터넷 받기 준비 — 케이블이 이어지는 순간에만 USB VPN 을 엽니다 "
+                    + "(그 전까지 이 폰은 와이파이/LTE 를 그대로 씁니다)");
         } else if (vpnKind == VPN_USB) {
             // 받기 → 주기 로 바꾼 경우에만 USB 터널 VPN 을 닫는다.
             // 차단 VPN 은 그대로 두고 reapply 가 판단하게 한다(껐다 켜면 잠깐 뚫린다).
@@ -298,7 +275,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         AppLog.add("연결 순서 — " + UsbLink.ORDER_STEP1 + " → " + UsbLink.ORDER_STEP2);
         updateNotification();
 
-        reapply(newRole == ROLE_SERVER ? "주기 시작" : "USB 터널 시작");
+        reapply(newRole == ROLE_SERVER ? "주기 시작" : "USB 터널 대기");
     }
 
     /**
@@ -361,7 +338,6 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     /** USB 터널을 멈춘다. VPN 이 USB 것이면 함께 닫는다(차단 VPN 은 reapply 가 정한다). */
     private void stopUsb(String why) {
-        main.removeCallbacks(usbGrace);
         usbVpnSuspended = false;
         if (link != null) {
             link.stop();
@@ -376,8 +352,6 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         running = false;
         mode = -1;
         usbStatus = "미연결";
-        usbEverConnected = false;
-        usbGraceDefers = 0;
         if (vpnKind == VPN_USB) {
             closeVpn(why);
         }
@@ -397,8 +371,13 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private void reapply(String why) {
         GuardStore store = new GuardStore(this);
         List<String> user = store.allowList();
-        List<String> system = EssentialServices.installed(this);
+        // `인터넷 유지용 최소 시스템 서비스 자동 허용` 을 끄면 시스템 서비스도 예외에서 뺀다.
+        boolean autoSystem = store.autoAllowSystem();
+        List<String> system = autoSystem
+                ? EssentialServices.installed(this)
+                : Collections.<String>emptyList();
         List<String> effective = Guard.effective(user, system);
+        boolean pauseOnWifi = store.pauseOnWifi();
 
         int kind = Networks.currentKind(this);
         networkLabel = Networks.label(kind);
@@ -435,7 +414,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
 
         boolean enabled = store.enabled();
-        int packed = decide(session(), kind, enabled, capOver, effective.size());
+        int packed = decide(session(), kind, enabled, capOver, effective.size(), pauseOnWifi);
         int tunnel = Guard.tunnel(packed);
         int reason = Guard.reason(packed);
 
@@ -641,11 +620,12 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     }
 
     /** Rust 코어의 판단(없으면 같은 규칙의 자바 판). */
-    private int decide(int session, int kind, boolean enabled, boolean capOver, int allow) {
+    private int decide(int session, int kind, boolean enabled, boolean capOver, int allow,
+            boolean pauseOnWifi) {
         try {
-            return Native.decide(session, kind, enabled, capOver, allow);
+            return Native.decide(session, kind, enabled, capOver, allow, pauseOnWifi);
         } catch (Throwable t) {
-            return Guard.decide(session, kind, enabled, capOver, allow);
+            return Guard.decide(session, kind, enabled, capOver, allow, pauseOnWifi);
         }
     }
 
@@ -746,12 +726,39 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     // --- UsbLink.Listener -------------------------------------------------
 
+    /**
+     * USB 장치·액세서리의 핸드셰이크가 끝나 데이터를 주고받을 수 있게 됐다 — **이때** USB VPN 을 연다.
+     *
+     * <p>받기 버튼을 누르자마자 `0.0.0.0/0` 을 가로채면 케이블을 기다리는 동안 폰의 와이파이·
+     * 인터넷이 먹통이 됐다(v2.0.4 까지). 이제 VPN 은 이 순간에만 열고, 그 TUN fd 를 Rust 코어에
+     * 넘겨 데이터 터널을 가동한다. 차단 VPN 이 켜져 있었으면 자리를 비켜 준다(VPN 은 하나만).</p>
+     */
+    @Override
+    public int onUsbLinkReady(String how) {
+        if (role != ROLE_CLIENT) {
+            return -1;
+        }
+        if (vpnKind != VPN_NONE) {
+            closeVpn("USB 터널 준비");
+        }
+        vpn = establishUsbVpn();
+        if (vpn == null) {
+            AppLog.add("USB VPN 을 열지 못했습니다 — VPN 동의를 다시 확인하세요");
+            lastError = "VPN 열기 실패";
+            usbVpnSuspended = true;
+            return -1;
+        }
+        vpnKind = VPN_USB;
+        establishedFor = "";
+        usbVpnSuspended = false;
+        AppLog.add("USB 연결 확인 — VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1)");
+        return vpn.getFd();
+    }
+
     @Override
     public void onUsbUp(String how) {
         usbStatus = how;
-        usbEverConnected = true;
-        usbGraceDefers = 0;
-        main.removeCallbacks(usbGrace);
+        reapply("USB 연결됨");
         updateNotification();
     }
 
@@ -759,45 +766,17 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     public void onUsbDown(String reason) {
         usbStatus = "미연결";
         lastError = reason;
-        updateNotification();
-        // 케이블은 그대로인데 끊긴 경우 UsbLink 가 1초 뒤 스스로 다시 붙는다.
-        // 그동안 USB VPN 이 그대로 있으면 모바일 데이터로 새지 않는다. 다만 기다려도
-        // 붙지 못하면 차단이 켜져 있을 때 블랙홀로 내려가 허용 앱이라도 쓰게 한다.
-        //
-        // 첫 연결도 못 한 채 권한 창·AOA 재열거·재탐색이 도는 중이면 아직 내릴 때가 아니다.
-        // 섣불리 내리면 재탐색이 기기를 찾아도 화면은 이미 "차단 모드"가 된다.
-        if (!running || mode != ROLE_CLIENT) {
-            return;
-        }
-        main.removeCallbacks(usbGrace);
-        main.postDelayed(usbGrace, graceFor());
-    }
-
-    /** 지금 기다려야 하는 시간 — 첫 연결 전이면 더 길게 본다. */
-    private long graceFor() {
-        return usbEverConnected ? USB_GRACE_MS : USB_GRACE_FIRST_MS;
-    }
-
-    /** 기다려도 USB 가 붙지 않았을 때 — 받기를 접고 차단으로 내려간다. */
-    private final Runnable usbGrace = new Runnable() {
-        @Override
-        public void run() {
-            if (!running || mode != ROLE_CLIENT || !"미연결".equals(usbStatus)) {
-                return;
+        // 케이블이 빠졌거나 스트림이 끊겼다 — USB VPN 을 **즉시** 닫아 폰이 원래 와이파이/LTE 로
+        // 바로 돌아가게 한다. 링크는 살아 있어 다시 꼽으면 그때 새로 연다(1초 뒤 자동 재연결).
+        if (running && mode == ROLE_CLIENT) {
+            if (vpnKind == VPN_USB) {
+                closeVpn("USB 연결 끊김 — 원래 회선으로 복귀");
             }
-            if (link != null && link.isSearching() && usbGraceDefers < USB_GRACE_DEFER_MAX) {
-                // 권한 응답·AOA 재열거·재탐색이 아직 도는 중 — 조금 더 기다린다.
-                usbGraceDefers++;
-                AppLog.add("USB 를 아직 찾는 중입니다 — 차단 모드로 내려가지 않고 조금 더 기다립니다");
-                main.postDelayed(this, graceFor());
-                return;
-            }
-            AppLog.add("USB 연결이 계속 없습니다 — 차단 모드로 내려갑니다");
-            restoreClient = true;
-            stopUsb("USB 연결 끊김");
+            usbVpnSuspended = true;
             reapply("USB 연결 끊김");
         }
-    };
+        updateNotification();
+    }
 
     @Override
     public void onNote(String line) {
@@ -838,8 +817,11 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private void updateNotification() {
         String text;
         if (running) {
-            text = (mode == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중")
-                    + " · " + usbStatus
+            String what = mode == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중";
+            if (mode == ROLE_CLIENT && usbVpnSuspended) {
+                what = "인터넷 받기 대기";
+            }
+            text = what + " · " + usbStatus
                     + (guardActive ? " · 데이터 차단" : "");
         } else if (guardActive) {
             text = guardStatus;

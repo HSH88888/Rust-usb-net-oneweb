@@ -22,6 +22,8 @@ final class GuardStore {
     private static final String KEY_ALLOWLIST = "allowlist_csv";
     private static final String KEY_CAP_BYTES = "cap_bytes";
     private static final String KEY_CAP_MONTHLY = "cap_monthly";
+    private static final String KEY_PAUSE_WIFI = "pause_on_wifi";
+    private static final String KEY_AUTO_ALLOW_SYSTEM = "auto_allow_system";
 
     private final SharedPreferences prefs;
 
@@ -124,5 +126,33 @@ final class GuardStore {
 
     void setCapPeriod(int period) {
         prefs.edit().putBoolean(KEY_CAP_MONTHLY, period != Guard.PERIOD_DAILY).apply();
+    }
+
+    /**
+     * `와이파이에서는 멈추기` — 기본값 **켜짐**.
+     *
+     * <p>켜져 있으면 와이파이에 붙어 있는 동안 차단 VPN 을 내리고, 끄면 와이파이에서도
+     * 모바일과 똑같이 막는다(한앱 데이터 v2.0.2 와 같은 기본값·이름).</p>
+     */
+    boolean pauseOnWifi() {
+        return prefs.getBoolean(KEY_PAUSE_WIFI, true);
+    }
+
+    void setPauseOnWifi(boolean on) {
+        prefs.edit().putBoolean(KEY_PAUSE_WIFI, on).apply();
+    }
+
+    /**
+     * `인터넷 유지용 최소 시스템 서비스 자동 허용` — 기본값 **켜짐**.
+     *
+     * <p>Google Play 서비스·NetworkStack 같은 연결 서비스를 자동으로 VPN 예외에 넣는다.
+     * 설치된 것만 넣는다({@link EssentialServices#installed}).</p>
+     */
+    boolean autoAllowSystem() {
+        return prefs.getBoolean(KEY_AUTO_ALLOW_SYSTEM, true);
+    }
+
+    void setAutoAllowSystem(boolean on) {
+        prefs.edit().putBoolean(KEY_AUTO_ALLOW_SYSTEM, on).apply();
     }
 }

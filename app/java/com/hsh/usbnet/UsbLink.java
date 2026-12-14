@@ -46,6 +46,15 @@ public final class UsbLink {
         void onUsbDown(String reason);
 
         void onNote(String line);
+
+        /**
+         * USB 장치·액세서리 연결과 핸드셰이크가 끝나 데이터를 주고받을 수 있게 된 순간.
+         *
+         * <p>받는 폰(클라이언트)은 이때 USB VPN 을 열고 그 TUN fd 를 돌려준다 — 누르자마자
+         * `0.0.0.0/0` 을 가로채면 케이블을 기다리는 동안 와이파이가 먹통이 되므로,
+         * 실제로 이어지기 전에는 VPN 을 열지 않는다. 실패하면 -1.</p>
+         */
+        int onUsbLinkReady(String how);
     }
 
     // AOA
@@ -74,6 +83,17 @@ public final class UsbLink {
     private volatile boolean running;
     private boolean registered;
     private boolean nativeStarted;
+    /**
+     * 받는 폰(클라이언트)인데 엔진을 아직 열지 않은 상태 — USB 가 실제로 붙었을 때 연다.
+     *
+     * <p>예전에는 `[인터넷 받기]` 를 누르는 순간 VPN 을 열어 케이블을 기다리는 동안
+     * 폰의 와이파이·인터넷이 먹통이 됐다. 이제는 엔진과 TUN 은 핸드셰이크가 끝난 뒤에 연다.</p>
+     */
+    private boolean deferredEngine;
+
+    /** 역할 값 — `UsbNetService.ROLE_*` 와 같다. */
+    private static final int ROLE_SERVER = 0;
+    private static final int ROLE_CLIENT = 1;
 
     private ParcelFileDescriptor[] up;
     private ParcelFileDescriptor[] down;
@@ -232,15 +252,29 @@ public final class UsbLink {
 
     // --- 세션 -------------------------------------------------------------
 
-    /** 터널 엔진을 시작하고 USB 를 찾는다. role: 0 = 주기(서버), 1 = 받기(클라이언트). */
+    /**
+     * USB 를 찾기 시작한다. role: 0 = 주기(서버), 1 = 받기(클라이언트).
+     *
+     * <p>받는 폰에 `tunFd < 0` 을 넘치면 **지연 오픈** — 엔진과 TUN 을 지금 열지 않고
+     * USB 가 실제로 붙었을 때({@link Listener#onUsbLinkReady}) 연다. 그동안 이 폰의
+     * 와이파이/LTE 는 정상으로 남는다.</p>
+     */
     public void begin(int role, int tunFd) {
         this.role = role;
         if (usb == null) {
             onNote("이 기기에는 USB 서비스가 없습니다");
             return;
         }
-        if (!startEngine(tunFd)) {
-            return;
+        if (role == ROLE_CLIENT && tunFd < 0) {
+            deferredEngine = true;
+            running = true;
+            onNote("케이블을 기다리는 중 — USB 가 이어지는 순간에만 VPN 을 엽니다 "
+                    + "(그 전까지 와이파이/LTE 는 그대로)");
+        } else {
+            deferredEngine = false;
+            if (!startEngine(tunFd)) {
+                return;
+            }
         }
         physicallyDetached = false;
         registerReceivers();
@@ -284,6 +318,7 @@ public final class UsbLink {
 
     public void stop() {
         running = false;
+        deferredEngine = false;
         main.removeCallbacks(reconnectTask);
         reconnectScheduled = false;
         reconnectTries = 0;
@@ -295,8 +330,24 @@ public final class UsbLink {
             chan = null;
         }
         resetAttempt();
+        stopEngine();
+        linkName = "";
+        onNote("터널 중지");
+    }
+
+    /**
+     * 엔진만 멈추고 파이프를 닫는다 — USB 가 끊겼을 때 터널이 차지한 TUN fd 를 놓아 준다.
+     *
+     * <p>USB 링크는 그대로 살아 있어 다시 꽂히면 {@link #startPumps} 가 새 VPN·새 엔진으로
+     * 이어 붙인다. 네이티브가 복제해 둔 TUN fd 도 이때 함께 닫힌다.</p>
+     */
+    private void stopEngine() {
         if (nativeStarted) {
-            Native.stop();
+            try {
+                Native.stop();
+            } catch (Throwable ignored) {
+                // 네이티브가 없어도 조용히 정리한다.
+            }
             nativeStarted = false;
         }
         closeQuietly(toNative);
@@ -305,8 +356,6 @@ public final class UsbLink {
         toNative = null;
         fromNative = null;
         logIn = null;
-        linkName = "";
-        onNote("터널 중지");
     }
 
     // --- USB 찾기 ---------------------------------------------------------
@@ -568,8 +617,8 @@ public final class UsbLink {
     /**
      * 권한 응답·AOA 재열거·재탐색을 아직 기다리는 중인가.
      *
-     * <p>`UsbNetService` 가 이 값으로 "첫 연결이 끝나기 전"을 알아보고, 그동안은
-     * 차단 모드로 섣부리 내려가지 않는다.</p>
+     * <p>화면·로그가 "아직 첫 연결 전"임을 알아보는 데 쓴다. 서비스는 이제 USB VPN 을
+     * 실제 연결 시점에만 열기 때문에 섣부른 차단 전환이 없다.</p>
      */
     public boolean isSearching() {
         synchronized (stateLock) {
@@ -811,6 +860,30 @@ public final class UsbLink {
         cancelRescan();
         physicallyDetached = false;
         linkName = how;
+        // 지연 오픈(클라이언트): **USB 핸드셰이크가 끝난 이 순간** 서비스가 USB VPN 을 열고
+        // TUN fd 를 준다. 그 전까지 이 폰의 와이파이/LTE 는 정상이었다.
+        if (!nativeStarted) {
+            int tunFd = -1;
+            if (role == ROLE_CLIENT) {
+                tunFd = listener.onUsbLinkReady(how);
+                if (tunFd < 0) {
+                    setStatus("USB VPN 을 열지 못해 데이터 통신을 시작하지 못했습니다");
+                    closeChannel();
+                    endAttempt();
+                    listener.onUsbDown("USB VPN 열기 실패");
+                    scheduleReconnect(null);
+                    return;
+                }
+            }
+            if (!startEngine(tunFd)) {
+                setStatus("터널 엔진을 시작하지 못했습니다");
+                closeChannel();
+                endAttempt();
+                listener.onUsbDown("터널 엔진 시작 실패");
+                scheduleReconnect(null);
+                return;
+            }
+        }
         onNote(how);
         listener.onUsbUp(how);
 
@@ -871,10 +944,10 @@ public final class UsbLink {
     }
 
     private void down(String reason) {
-        if (chan != null) {
-            UsbChan c = chan;
-            chan = null;
-            c.close();
+        closeChannel();
+        // USB 가 끊기면 엔진도 멈춰 TUN fd 를 늘어놓는다 — 폰은 골끔 와이파이/LTE 로 돌아간다.
+        if (deferredEngine) {
+            stopEngine();
         }
         resetAttempt(); // 다음에 케이블을 다시 꽂으면 새로 연결한다.
         linkName = "";
@@ -894,6 +967,15 @@ public final class UsbLink {
     private void onNote(String line) {
         AppLog.add(line);
         listener.onNote(line);
+    }
+
+    /** USB 채널만 닫는다(엔진·파이프는 그대로). */
+    private void closeChannel() {
+        UsbChan c = chan;
+        chan = null;
+        if (c != null) {
+            c.close();
+        }
     }
 
     private void setStatus(String text) {

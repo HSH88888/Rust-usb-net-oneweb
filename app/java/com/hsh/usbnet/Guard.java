@@ -34,6 +34,8 @@ final class Guard {
     static final int REASON_BLOCK_OTHER = 8;
     /** USB 인터넷 주는 중 — 차단 VPN 을 USB 가 끝날 때까지 미룬다. */
     static final int REASON_USB_SERVER = 9;
+    /** 와이파이까지 차단 — `와이파이에서는 멈추기` 가 꺼져 있을 때. */
+    static final int REASON_BLOCK_WIFI = 10;
 
     static final int LEVEL_UNSET = 0;
     static final int LEVEL_OK = 1;
@@ -76,7 +78,8 @@ final class Guard {
     }
 
     /** 네이티브를 못 쓸 때 쓰는 자바 판 — `firewall.rs::decide` 와 같은 규칙. */
-    static int decide(int session, int kind, boolean enabled, boolean capExceeded, int allowCount) {
+    static int decide(int session, int kind, boolean enabled, boolean capExceeded, int allowCount,
+            boolean pauseOnWifi) {
         if (session == UsbNetService.SESSION_USB_CLIENT) {
             return REASON_USB_CLIENT << 8 | TUNNEL_USB;
         }
@@ -94,7 +97,10 @@ final class Guard {
             return REASON_NO_NETWORK << 8 | TUNNEL_NONE;
         }
         if (kind == Networks.KIND_WIFI) {
-            return REASON_WIFI << 8 | TUNNEL_NONE;
+            // 와이파이에서는 멈추기(기본) — 끄면 와이파이에서도 막는다, 사유만 다르게.
+            return pauseOnWifi
+                    ? REASON_WIFI << 8 | TUNNEL_NONE
+                    : REASON_BLOCK_WIFI << 8 | TUNNEL_BLACKHOLE;
         }
         if (kind == Networks.KIND_CELLULAR) {
             return (capExceeded ? REASON_BLOCK_CAP : REASON_BLOCK_CELLULAR) << 8 | TUNNEL_BLACKHOLE;
@@ -130,6 +136,8 @@ final class Guard {
                         + " 한도 초과로 전체 차단 중";
             case REASON_BLOCK_OTHER:
                 return "모바일 데이터 차단 중 · 허용 " + allowCount + "개";
+            case REASON_BLOCK_WIFI:
+                return "와이파이까지 차단 중 · 허용 " + allowCount + "개";
             default:
                 return "대기 중";
         }

@@ -103,9 +103,10 @@ public final class Native {
      *
      * @param session   0 = 없음, 1 = USB 주기, 2 = USB 받기
      * @param kind      0 = 연결 없음, 1 = 와이파이, 2 = 모바일, 3 = 기타
+     * @param pauseOnWifi 와이파이에서 차단을 내릴지(기본 true)
      */
     public static native int decide(int session, int kind, boolean enabled, boolean capExceeded,
-            int allowlist);
+            int allowlist, boolean pauseOnWifi);
 
     /** 오늘 사용량·일일 한도 단계(0 없음, 1 여유, 2 주의, 3 거의 다 씀, 4 초과). */
     public static native int capLevel(long used, long limit);

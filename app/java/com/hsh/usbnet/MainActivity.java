@@ -6,7 +6,9 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.usb.UsbManager;
 import android.net.Uri;
@@ -28,7 +30,9 @@ import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -57,6 +61,16 @@ public class MainActivity extends Activity {
     private static final int TAB_USB = 0;
     private static final int TAB_BLOCK = 1;
 
+    /** `데이터 차단` 탭 안의 서브탭. */
+    private static final int TAB_APPS = 0;
+    private static final int TAB_CAP = 1;
+    private static final int TAB_DIAG = 2;
+
+    /** USB 화면의 안내 문구(받기 중에는 와이파이 대신 USB 로 통신). */
+    private static final String USB_NOTE =
+            "인터넷 받기 중에는 와이파이 대신 USB 케이블로 통신합니다. "
+            + "케이블을 연결하기 전까지는 이 폰의 와이파이/LTE 가 그대로 동작합니다.";
+
     private static final int BG = 0xFF0B0F14;
     private static final int CARD = 0xFF141C24;
     private static final int LINE = 0xFF223040;
@@ -83,6 +97,7 @@ public class MainActivity extends Activity {
     private TextView rttValue;
     private TextView apkValue;
     private TextView statusPill;
+    private TextView usbNote;
     private TextView orderStep1;
     private TextView orderStep2;
     private TextView logView;
@@ -90,29 +105,57 @@ public class MainActivity extends Activity {
 
     // 차단 화면
     private TextView blockPill;
+    private TextView blockTitle;
+    private TextView blockSummary;
+    private TextView blockDropped;
+    private TextView btApps;
+    private TextView btCap;
+    private TextView btDiag;
+    private View appsPage;
+    private View capPage;
+    private View diagPage;
+    private Switch guardSwitch;
+    private Switch pauseSwitch;
+    private Switch systemSwitch;
+
+    // 차단 — 진단
     private TextView netValue;
     private TextView guardValue;
-    private TextView todayLabel;
-    private TextView todayValue;
-    private TextView capLabel;
-    private TextView capValue;
-    private TextView capPctValue;
     private TextView allowValue;
     private TextView sysValue;
     private TextView dropValue;
-    private TextView capHint;
-    private TextView appCount;
+    private TextView diagExcluded;
+    private TextView diagAuto;
+    private TextView diagEngine;
     private TextView blockLog;
     private ScrollView blockLogScroll;
-    private Switch guardSwitch;
+
+    // 차단 — 허용 앱
+    private TextView appCount;
+    private EditText searchInput;
+    private CheckBox showSystemBox;
+    private LinearLayout appList;
+
+    // 차단 — 데이터 한도
     private Button usageButton;
     private EditText capInput;
-    private EditText searchInput;
     private Button unitMb;
     private Button unitGb;
     private Button periodMonthly;
     private Button periodDaily;
-    private LinearLayout appList;
+    private LinearLayout presetRow;
+    private TextView capCurrent;
+    private TextView capPeriodHint;
+    private TextView capHint;
+    private TextView usageLine;
+    private TextView usagePct;
+    private TextView usageLevel;
+    private TextView usageToday;
+    private TextView usageMonth;
+    private TextView usageRemaining;
+    private TextView usageSource;
+    private TextView usageWarn;
+    private ProgressBar usageBar;
 
     private boolean nativeOk = true;
 
@@ -125,6 +168,10 @@ public class MainActivity extends Activity {
 
     private boolean unitIsGb = true;
     private int capPeriod = Guard.PERIOD_MONTHLY;
+    /** 지금 보이는 서브탭(TAB_APPS/TAB_CAP/TAB_DIAG). */
+    private int blockTab = TAB_APPS;
+    /** `시스템 앱까지 보기` 체크. */
+    private boolean showSystem = false;
     /** 마지막으로 물어본 상대 앱 버전 — 같은 상대에게 업데이트를 반복해 권하지 않으려고. */
     private int askedPeerVer = -1;
     /** 앱 업데이트 대화상자가 떠 있는가. */
@@ -133,8 +180,10 @@ public class MainActivity extends Activity {
     private int lastApkState = -1;
     private boolean usageOk = false;
     private long todayBytes = 0;
+    private long monthBytes = 0;
     private long todayAt = 0;
-    private boolean switchGuard = false;
+    /** 스위치를 코드로 맞추는 중 — 리스너가 사용자 조작으로 오해하지 않게. */
+    private boolean syncingSwitches = false;
     private boolean awaitingGuard = false;
     private String filter = "";
     private List<Apps.Entry> allApps = new ArrayList<>();
@@ -152,13 +201,16 @@ public class MainActivity extends Activity {
                 io.execute(new Runnable() {
                     @Override
                     public void run() {
-                        final int period = new GuardStore(MainActivity.this).capPeriod();
-                        final long bytes = Usage.mobileBytes(getApplicationContext(), period);
+                        final long today = Usage.mobileBytes(
+                                getApplicationContext(), Guard.PERIOD_DAILY);
+                        final long month = Usage.mobileBytes(
+                                getApplicationContext(), Guard.PERIOD_MONTHLY);
                         final boolean ok = Usage.hasAccess(getApplicationContext());
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
-                                todayBytes = bytes;
+                                todayBytes = today;
+                                monthBytes = month;
                                 usageOk = ok;
                                 refreshBlockNumbers();
                             }
@@ -380,6 +432,11 @@ public class MainActivity extends Activity {
         buttons.addView(stop, weight(1f));
         root.addView(buttons);
 
+        // 인터넷 받기의 동작 안내 — VPN 은 케이블이 실제로 이어진 뒤에만 열린다.
+        usbNote = textView(USB_NOTE, 11, DIM, false);
+        usbNote.setPadding(0, dp(4), 0, dp(2));
+        root.addView(usbNote);
+
         addLogHeader(root, 6);
 
         logView = textView("", 11, 0xFFB6C7D3, false);
@@ -395,40 +452,89 @@ public class MainActivity extends Activity {
         return root;
     }
 
-    // --- 데이터 차단 화면 --------------------------------------------------
+    // --- 데이터 차단 화면 (한앱 데이터 구성 그대로) -------------------------
 
+    /**
+     * `데이터 차단` 화면 — 한앱 데이터(phone-internet-only v2.0.2)와 같은 구성.
+     *
+     * <p>위쪽 상태 카드에 스위치 세 개(차단 · 와이파이에서는 멈추기 · 시스템 서비스 자동 허용)를
+     * 두고, 그 아래 서브탭 **[허용 앱] · [데이터 한도] · [진단]** 으로 나눈다. 서브탭마다 자기
+     * 스크롤을 가지므로 한도를 저장해도 화면이 맨 밑으로 튀지 않는다(포커스를 건드리지 않음).</p>
+     */
     private View buildBlockPage() {
-        ScrollView scroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(root, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
         blockPill = textView("●  차단 꺼짐", 15, DIM, true);
         blockPill.setGravity(Gravity.CENTER);
         blockPill.setPadding(dp(12), dp(10), dp(12), dp(10));
         blockPill.setBackground(roundRect(CARD, dp(10), LINE));
-        root.addView(blockPill, matchWidth(0, 0, 0, dp(8)));
+        root.addView(blockPill, matchWidth(0, 0, 0, dp(6)));
 
-        // 스위치
-        LinearLayout switchCard = new LinearLayout(this);
-        switchCard.setOrientation(LinearLayout.HORIZONTAL);
-        switchCard.setGravity(Gravity.CENTER_VERTICAL);
-        switchCard.setBackground(roundRect(CARD, dp(10), LINE));
-        switchCard.setPadding(dp(14), dp(8), dp(10), dp(8));
-        LinearLayout switchText = new LinearLayout(this);
-        switchText.setOrientation(LinearLayout.VERTICAL);
-        switchText.setLayoutParams(new LinearLayout.LayoutParams(0,
+        root.addView(buildStatusCard(), matchWidth(0, 0, 0, dp(6)));
+
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        btApps = subTabView("허용 앱");
+        btCap = subTabView("데이터 한도");
+        btDiag = subTabView("진단");
+        btApps.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBlockTab(TAB_APPS);
+            }
+        });
+        btCap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBlockTab(TAB_CAP);
+            }
+        });
+        btDiag.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBlockTab(TAB_DIAG);
+            }
+        });
+        tabs.addView(btApps, weight(1f));
+        tabs.addView(btCap, weight(1f));
+        tabs.addView(btDiag, weight(1f));
+        root.addView(tabs, matchWidth(0, 0, 0, dp(6)));
+
+        FrameLayout content = new FrameLayout(this);
+        appsPage = buildAppsPage();
+        capPage = buildCapPage();
+        diagPage = buildDiagPage();
+        content.addView(appsPage, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        content.addView(capPage, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        content.addView(diagPage, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(content, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        showBlockTab(TAB_APPS);
+        return root;
+    }
+
+    /** 상단 카드 — 상태 문장 + 차단 스위치, 그리고 설정 스위치 두 개. */
+    private View buildStatusCard() {
+        LinearLayout card = card();
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        blockTitle = textView("●  차단 꺼짐", 18, DIM, true);
+        blockTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        switchText.addView(textView("데이터 차단", 15, TEXT, true));
-        switchText.addView(textView("모바일 데이터에서 고른 앱만 인터넷", 11, DIM, false));
-        switchCard.addView(switchText);
+        top.addView(blockTitle);
         guardSwitch = new Switch(this);
         guardSwitch.setChecked(false);
         guardSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton b, boolean checked) {
-                if (switchGuard) {
+                if (syncingSwitches) {
                     return;
                 }
                 if (checked) {
@@ -438,156 +544,80 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        switchCard.addView(guardSwitch);
-        root.addView(switchCard, matchWidth(0, 0, 0, dp(2)));
+        top.addView(guardSwitch);
+        card.addView(top);
 
-        // 상태 카드
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundRect(CARD, dp(12), LINE));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        netValue = addRow(card, "현재 회선");
-        guardValue = addRow(card, "차단 상태");
-        TextView[] usageSlot = new TextView[1];
-        todayValue = addRow(card, Guard.usageLabel(capPeriod), usageSlot);
-        todayLabel = usageSlot[0];
-        TextView[] capSlot = new TextView[1];
-        capValue = addRow(card, Guard.limitLabel(capPeriod), capSlot);
-        capLabel = capSlot[0];
-        capPctValue = addRow(card, "한도 사용률");
-        allowValue = addRow(card, "허용 / 차단");
-        sysValue = addRow(card, "자동 제외 서비스");
-        dropValue = addRow(card, "버린 패킷");
-        root.addView(card, matchWidth(0, dp(2), 0, dp(2)));
+        blockSummary = textView("허용 앱 0개 · 나머지 앱은 모바일 데이터 차단", 13, DIM, false);
+        blockSummary.setPadding(0, dp(6), 0, 0);
+        card.addView(blockSummary);
 
-        // 사용량 권한
-        LinearLayout permCard = new LinearLayout(this);
-        permCard.setOrientation(LinearLayout.VERTICAL);
-        permCard.setBackground(roundRect(CARD, dp(10), LINE));
-        permCard.setPadding(dp(14), dp(10), dp(14), dp(10));
-        TextView permTitle = textView("오늘 사용량 읽기", 11, DIM, true);
-        permCard.addView(permTitle);
-        usageButton = button("사용량 접근 권한 열기", AMBER, 0xFF2A2005);
-        usageButton.setOnClickListener(new View.OnClickListener() {
+        blockDropped = textView("", 13, DIM, false);
+        blockDropped.setPadding(0, dp(2), 0, 0);
+        card.addView(blockDropped);
+
+        card.addView(divider());
+
+        pauseSwitch = new Switch(this);
+        pauseSwitch.setChecked(true);
+        pauseSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
-            public void onClick(View v) {
-                try {
-                    startActivity(Usage.accessIntent(MainActivity.this));
-                } catch (Exception e) {
-                    AppLog.add("사용량 설정 화면을 열지 못했습니다: " + e);
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                if (syncingSwitches) {
+                    return;
                 }
-            }
-        });
-        LinearLayout.LayoutParams permLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        permLp.setMargins(0, dp(6), 0, 0);
-        permCard.addView(usageButton, permLp);
-        root.addView(permCard, matchWidth(0, dp(2), 0, dp(2)));
-
-        // 한도 입력 — 기준(한 달/하루) + 값 + 자동 차단
-        LinearLayout capCard = new LinearLayout(this);
-        capCard.setOrientation(LinearLayout.VERTICAL);
-        capCard.setBackground(roundRect(CARD, dp(10), LINE));
-        capCard.setPadding(dp(14), dp(10), dp(14), dp(10));
-        capCard.addView(textView("한도 (넘으면 자동 차단)", 11, DIM, true));
-
-        capCard.addView(textView("한도 기준", 12, DIM, false));
-        LinearLayout periodRow = new LinearLayout(this);
-        periodRow.setOrientation(LinearLayout.HORIZONTAL);
-        periodRow.setGravity(Gravity.CENTER_VERTICAL);
-        periodRow.setPadding(0, dp(4), 0, dp(2));
-        periodMonthly = button(Guard.periodButton(Guard.PERIOD_MONTHLY), GREEN, 0xFF07240F);
-        periodDaily = button(Guard.periodButton(Guard.PERIOD_DAILY), 0xFF2A3542, TEXT);
-        periodMonthly.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                selectCapPeriod(Guard.PERIOD_MONTHLY);
-            }
-        });
-        periodDaily.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                selectCapPeriod(Guard.PERIOD_DAILY);
-            }
-        });
-        periodRow.addView(periodMonthly, weight(1f));
-        periodRow.addView(periodDaily, weight(1f));
-        capCard.addView(periodRow);
-
-        LinearLayout capRow = new LinearLayout(this);
-        capRow.setOrientation(LinearLayout.HORIZONTAL);
-        capRow.setGravity(Gravity.CENTER_VERTICAL);
-        capRow.setPadding(0, dp(6), 0, 0);
-        capInput = new EditText(this);
-        capInput.setHint("예: 500 또는 1.5");
-        capInput.setHintTextColor(DIM);
-        capInput.setTextColor(TEXT);
-        capInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        capInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        capInput.setSingleLine(true);
-        capInput.setBackground(roundRect(0xFF0E151C, dp(8), LINE));
-        capInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        capInput.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        capRow.addView(capInput);
-
-        unitMb = button("MB", 0xFF2A3542, TEXT);
-        unitGb = button("GB", GREEN, 0xFF07240F);
-        unitMb.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                unitIsGb = false;
-                paintUnits();
-            }
-        });
-        unitGb.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                unitIsGb = true;
-                paintUnits();
-            }
-        });
-        capRow.addView(unitMb, smallWeight());
-        capRow.addView(unitGb, smallWeight());
-        capCard.addView(capRow);
-
-        LinearLayout capButtons = new LinearLayout(this);
-        capButtons.setOrientation(LinearLayout.HORIZONTAL);
-        capButtons.setPadding(0, dp(6), 0, 0);
-        Button apply = button("한도 적용", BLUE, 0xFF071C33);
-        apply.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyCap();
-            }
-        });
-        Button clear = button("한도 없음", 0xFF2A3542, TEXT);
-        clear.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                capInput.setText("");
-                new GuardStore(MainActivity.this).setCapBytes(0);
-                capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
-                capHint.setTextColor(DIM);
+                new GuardStore(MainActivity.this).setPauseOnWifi(checked);
                 UsbNetService.poke(MainActivity.this);
                 refreshBlock();
             }
         });
-        capButtons.addView(apply, weight(1f));
-        capButtons.addView(clear, weight(1f));
-        capCard.addView(capButtons);
+        card.addView(switchRow("와이파이에서는 멈추기", "와이파이에 연결되면 차단을 잠시 꺼요", pauseSwitch));
 
-        capHint = textView("", 11, DIM, false);
-        capHint.setPadding(0, dp(4), 0, 0);
-        capCard.addView(capHint);
-        root.addView(capCard, matchWidth(0, dp(2), 0, dp(2)));
+        card.addView(divider());
 
-        // 허용 앱
-        LinearLayout appsCard = new LinearLayout(this);
-        appsCard.setOrientation(LinearLayout.VERTICAL);
-        appsCard.setBackground(roundRect(CARD, dp(10), LINE));
-        appsCard.setPadding(dp(14), dp(10), dp(14), dp(10));
-        appsCard.addView(textView("허용할 앱 (체크한 앱만 데이터 사용)", 11, DIM, true));
+        systemSwitch = new Switch(this);
+        systemSwitch.setChecked(true);
+        systemSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                if (syncingSwitches) {
+                    return;
+                }
+                new GuardStore(MainActivity.this).setAutoAllowSystem(checked);
+                UsbNetService.poke(MainActivity.this);
+                refreshBlock();
+            }
+        });
+        card.addView(switchRow("인터넷 유지용 최소 시스템 서비스 자동 허용",
+                "Google Play 서비스·NetworkStack 등 기본 연결 서비스가 같이 통과해야 고른 앱도 "
+                        + "인터넷이 돼요. 설치된 것만 자동으로 넣어요.",
+                systemSwitch));
+        return card;
+    }
+
+    /** 왼쪽에 제목·설명, 오른쪽에 스위치 하나. */
+    private View switchRow(String title, String desc, Switch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(textView(title, 14, TEXT, false));
+        TextView d = textView(desc, 12, DIM, false);
+        d.setPadding(0, dp(2), dp(8), 0);
+        col.addView(d);
+        row.addView(col);
+        row.addView(sw);
+        return row;
+    }
+
+    // --- 서브탭: 허용 앱 --------------------------------------------------
+
+    private View buildAppsPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
 
         searchInput = new EditText(this);
         searchInput.setHint("앱 검색");
@@ -598,9 +628,6 @@ public class MainActivity extends Activity {
         searchInput.setInputType(InputType.TYPE_CLASS_TEXT);
         searchInput.setBackground(roundRect(0xFF0E151C, dp(8), LINE));
         searchInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        searchLp.setMargins(0, dp(6), 0, dp(2));
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -618,18 +645,247 @@ public class MainActivity extends Activity {
                 // 쓰지 않는다.
             }
         });
-        appsCard.addView(searchInput, searchLp);
+        root.addView(searchInput, matchWidth(0, 0, 0, dp(4)));
 
-        appCount = textView("앱 목록을 불러오는 중…", 11, DIM, false);
-        appCount.setPadding(0, dp(2), 0, dp(2));
-        appsCard.addView(appCount);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, dp(2), 0, dp(2));
+        showSystemBox = new CheckBox(this);
+        showSystemBox.setText("시스템 앱까지 보기");
+        showSystemBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        showSystemBox.setTextColor(TEXT);
+        showSystemBox.setChecked(false);
+        showSystemBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                showSystem = checked;
+                rebuildAppList();
+            }
+        });
+        showSystemBox.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(showSystemBox);
+        appCount = textView("허용 0개", 13, BLUE, true);
+        bar.addView(appCount);
+        root.addView(bar);
 
         appList = new LinearLayout(this);
         appList.setOrientation(LinearLayout.VERTICAL);
-        appsCard.addView(appList);
-        root.addView(appsCard, matchWidth(0, dp(2), 0, dp(2)));
+        ScrollView listScroll = new ScrollView(this);
+        listScroll.addView(appList);
+        root.addView(listScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        return root;
+    }
 
-        addLogHeader(root, 8);
+    // --- 서브탭: 데이터 한도 ----------------------------------------------
+
+    private View buildCapPage() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout capCard = card();
+        capCard.addView(textView("한도 기준", 14, TEXT, true));
+        LinearLayout periodRow = new LinearLayout(this);
+        periodRow.setOrientation(LinearLayout.HORIZONTAL);
+        periodRow.setPadding(0, dp(8), 0, 0);
+        periodMonthly = toggle("한 달 기준");
+        periodDaily = toggle("하루 기준");
+        periodMonthly.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectCapPeriod(Guard.PERIOD_MONTHLY);
+            }
+        });
+        periodDaily.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectCapPeriod(Guard.PERIOD_DAILY);
+            }
+        });
+        periodRow.addView(periodMonthly);
+        periodRow.addView(periodDaily);
+        capCard.addView(periodRow);
+        capPeriodHint = textView("이번 달 사용량과 비교해요", 12, DIM, false);
+        capPeriodHint.setPadding(0, dp(4), 0, 0);
+        capCard.addView(capPeriodHint);
+
+        capCard.addView(spacer(14));
+        capCard.addView(textView("용량 단위", 14, TEXT, true));
+        LinearLayout unitRow = new LinearLayout(this);
+        unitRow.setOrientation(LinearLayout.HORIZONTAL);
+        unitRow.setPadding(0, dp(8), 0, 0);
+        unitMb = toggle("MB");
+        unitGb = toggle("GB");
+        unitMb.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                unitIsGb = false;
+                paintUnits();
+            }
+        });
+        unitGb.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                unitIsGb = true;
+                paintUnits();
+            }
+        });
+        unitRow.addView(unitMb);
+        unitRow.addView(unitGb);
+        capCard.addView(unitRow);
+
+        presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setPadding(0, dp(10), 0, 0);
+        capCard.addView(presetRow);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(0, dp(10), 0, 0);
+        capInput = new EditText(this);
+        capInput.setHint("직접 입력");
+        capInput.setHintTextColor(DIM);
+        capInput.setTextColor(TEXT);
+        capInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        capInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        capInput.setSingleLine(true);
+        capInput.setBackground(roundRect(0xFF0E151C, dp(8), LINE));
+        capInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        capInput.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        inputRow.addView(capInput);
+        Button save = button("저장", BLUE, 0xFF071C33);
+        save.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        save.setPadding(dp(18), dp(10), dp(18), dp(10));
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                applyCap();
+            }
+        });
+        inputRow.addView(save);
+        capCard.addView(inputRow);
+
+        LinearLayout currentRow = new LinearLayout(this);
+        currentRow.setOrientation(LinearLayout.HORIZONTAL);
+        currentRow.setGravity(Gravity.CENTER_VERTICAL);
+        currentRow.setPadding(0, dp(10), 0, 0);
+        capCurrent = textView("현재 한도: 없음", 13, DIM, false);
+        capCurrent.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        currentRow.addView(capCurrent);
+        Button clear = textButton("한도 없애기", BLUE);
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                clearCap();
+            }
+        });
+        currentRow.addView(clear);
+        capCard.addView(currentRow);
+
+        capHint = textView("", 11, DIM, false);
+        capHint.setPadding(0, dp(6), 0, 0);
+        capCard.addView(capHint);
+        root.addView(capCard, matchWidth(0, 0, 0, dp(8)));
+
+        // 사용량 카드
+        LinearLayout usageCard = card();
+        usageCard.addView(textView("사용량", 14, TEXT, true));
+        usageLine = textView("-", 15, TEXT, false);
+        usageLine.setPadding(0, dp(8), 0, 0);
+        usageCard.addView(usageLine);
+        usageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        usageBar.setMax(100);
+        usageBar.setProgress(0);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(10));
+        barLp.setMargins(0, dp(8), 0, 0);
+        usageCard.addView(usageBar, barLp);
+
+        LinearLayout pctRow = new LinearLayout(this);
+        pctRow.setOrientation(LinearLayout.HORIZONTAL);
+        pctRow.setPadding(0, dp(6), 0, dp(2));
+        usagePct = textView("0.0%", 13, TEXT, true);
+        usagePct.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pctRow.addView(usagePct);
+        usageLevel = textView("한도 없음", 13, DIM, true);
+        pctRow.addView(usageLevel);
+        usageCard.addView(pctRow);
+
+        usageToday = addRow(usageCard, "오늘 사용");
+        usageMonth = addRow(usageCard, "이번 달 사용");
+        usageRemaining = addRow(usageCard, "남은 양");
+
+        usageSource = textView("", 11, DIM, false);
+        usageSource.setPadding(0, dp(6), 0, 0);
+        usageCard.addView(usageSource);
+
+        usageWarn = textView("정확한 사용량을 보려면 사용 정보 접근을 허용해 주세요.", 12, AMBER, false);
+        usageWarn.setPadding(0, dp(8), 0, dp(4));
+        usageCard.addView(usageWarn);
+
+        usageButton = button("사용 정보 접근 켜기", AMBER, 0xFF2A2005);
+        usageButton.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        usageButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    startActivity(Usage.accessIntent(MainActivity.this));
+                } catch (Exception e) {
+                    AppLog.add("사용량 설정 화면을 열지 못했습니다: " + e);
+                }
+            }
+        });
+        usageCard.addView(usageButton);
+        root.addView(usageCard, matchWidth(0, 0, 0, dp(8)));
+
+        paintUnits();
+        paintPeriods();
+        buildPresets();
+        return scroll;
+    }
+
+    // --- 서브탭: 진단 ----------------------------------------------------
+
+    private View buildDiagPage() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout card = card();
+        card.addView(textView("VPN 제외 결과", 14, TEXT, true));
+        card.addView(textView("허용한 앱은 VPN 밖에서 통신해야 정상이에요.", 12, DIM, false));
+        diagExcluded = textView("-", 12, TEXT, false);
+        diagExcluded.setPadding(0, dp(6), 0, 0);
+        card.addView(diagExcluded);
+
+        card.addView(spacer(10));
+        card.addView(textView("자동 허용된 시스템 서비스", 13, TEXT, true));
+        diagAuto = textView("-", 12, TEXT, false);
+        diagAuto.setPadding(0, dp(4), 0, 0);
+        card.addView(diagAuto);
+
+        card.addView(spacer(10));
+        netValue = addRow(card, "현재 회선");
+        guardValue = addRow(card, "차단 상태");
+        allowValue = addRow(card, "허용 / 차단");
+        sysValue = addRow(card, "자동 제외 서비스");
+        dropValue = addRow(card, "버린 패킷");
+        diagEngine = textView("-", 11, DIM, false);
+        diagEngine.setPadding(0, dp(6), 0, 0);
+        card.addView(diagEngine);
+        root.addView(card, matchWidth(0, 0, 0, dp(6)));
+
+        addLogHeader(root, 4);
         blockLog = textView("", 11, 0xFFB6C7D3, false);
         blockLog.setTypeface(Typeface.MONOSPACE);
         blockLog.setTextIsSelectable(true);
@@ -637,14 +893,52 @@ public class MainActivity extends Activity {
         blockLogScroll.setBackground(roundRect(CARD, dp(10), LINE));
         blockLogScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
         blockLogScroll.addView(blockLog);
-        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(150));
-        root.addView(blockLogScroll, logLp);
-
-        paintUnits();
-        paintPeriods();
-        return scroll;
+        root.addView(blockLogScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        return root;
     }
+
+    // --- 서브탭 전환 ------------------------------------------------------
+
+    private void showBlockTab(int which) {
+        blockTab = which;
+        appsPage.setVisibility(which == TAB_APPS ? View.VISIBLE : View.GONE);
+        capPage.setVisibility(which == TAB_CAP ? View.VISIBLE : View.GONE);
+        diagPage.setVisibility(which == TAB_DIAG ? View.VISIBLE : View.GONE);
+        paintSubTabs();
+        if (which == TAB_CAP) {
+            syncCapInput();
+            refreshBlockNumbers();
+        } else if (which == TAB_APPS) {
+            updateAppCount();
+        } else {
+            refreshBlockNumbers();
+        }
+    }
+
+    private void paintSubTabs() {
+        paintSubTab(btApps, blockTab == TAB_APPS);
+        paintSubTab(btCap, blockTab == TAB_CAP);
+        paintSubTab(btDiag, blockTab == TAB_DIAG);
+    }
+
+    private void paintSubTab(TextView t, boolean on) {
+        if (t == null) {
+            return;
+        }
+        t.setBackground(roundRect(on ? 0xFF12293F : CARD, dp(10), on ? BLUE : LINE));
+        t.setTextColor(on ? BLUE : DIM);
+    }
+
+    private TextView subTabView(String label) {
+        TextView t = textView(label, 13, DIM, true);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(9), 0, dp(9));
+        t.setBackground(roundRect(CARD, dp(10), LINE));
+        return t;
+    }
+
+    // --- 한도 조작 --------------------------------------------------------
 
     /** 한도 기준을 바꿔 저장하고 화면·서비스에 반영한다. */
     private void selectCapPeriod(int period) {
@@ -661,39 +955,186 @@ public class MainActivity extends Activity {
             return;
         }
         boolean monthly = capPeriod == Guard.PERIOD_MONTHLY;
-        periodMonthly.setBackground(roundRect(monthly ? GREEN : 0xFF2A3542, dp(10),
-                monthly ? GREEN : 0xFF2A3542));
-        periodMonthly.setTextColor(monthly ? 0xFF07240F : TEXT);
-        periodDaily.setBackground(roundRect(monthly ? 0xFF2A3542 : GREEN, dp(10),
-                monthly ? 0xFF2A3542 : GREEN));
-        periodDaily.setTextColor(monthly ? TEXT : 0xFF07240F);
+        paintToggle(periodMonthly, monthly);
+        paintToggle(periodDaily, !monthly);
     }
 
-    /** 기준이 바뀌었을 때 상단 카드 행 이름·한도 힌트 문구를 맞춘다. */
+    /** 기준이 바뀌었을 때 안내 문구·현재 한도 표기를 맞춘다(스크롤·포커스는 건드리지 않는다). */
     private void applyPeriodUi() {
-        if (todayLabel != null) {
-            todayLabel.setText(Guard.usageLabel(capPeriod));
-        }
-        if (capLabel != null) {
-            capLabel.setText(Guard.limitLabel(capPeriod));
-        }
-        if (capHint != null) {
-            long cap = new GuardStore(this).capBytes();
-            capHint.setText(cap > 0
-                    ? Guard.limitLabel(capPeriod) + " " + Guard.bytes(cap) + " — 넘으면 자동으로 차단합니다"
-                    : Guard.limitLabel(capPeriod) + " 없음");
-            capHint.setTextColor(DIM);
+        if (capPeriodHint != null) {
+            capPeriodHint.setText(capPeriod == Guard.PERIOD_DAILY
+                    ? "오늘 사용량과 비교해요"
+                    : "이번 달 사용량과 비교해요");
         }
         paintPeriods();
+        refreshBlockNumbers();
     }
 
     private void paintUnits() {
-        unitMb.setBackground(roundRect(unitIsGb ? 0xFF2A3542 : GREEN, dp(8),
-                unitIsGb ? 0xFF2A3542 : GREEN));
-        unitMb.setTextColor(unitIsGb ? TEXT : 0xFF07240F);
-        unitGb.setBackground(roundRect(unitIsGb ? GREEN : 0xFF2A3542, dp(8),
-                unitIsGb ? GREEN : 0xFF2A3542));
-        unitGb.setTextColor(unitIsGb ? 0xFF07240F : TEXT);
+        if (unitMb == null || unitGb == null) {
+            return;
+        }
+        paintToggle(unitMb, !unitIsGb);
+        paintToggle(unitGb, unitIsGb);
+        if (capInput != null) {
+            capInput.setHint(unitIsGb ? "직접 입력 (GB)" : "직접 입력 (MB)");
+        }
+        buildPresets();
+    }
+
+    private void paintToggle(Button b, boolean on) {
+        b.setBackground(roundRect(on ? GREEN : 0xFF2A3542, dp(10),
+                on ? GREEN : 0xFF2A3542));
+        b.setTextColor(on ? 0xFF07240F : TEXT);
+    }
+
+    /** 지금 단위에 맞는 프리셋 칩 — MB 면 100/300/500 MB, GB 면 1/3/5 GB. */
+    private void buildPresets() {
+        if (presetRow == null) {
+            return;
+        }
+        presetRow.removeAllViews();
+        double[] amounts = unitIsGb
+                ? new double[] {1, 3, 5}
+                : new double[] {100, 300, 500};
+        for (int i = 0; i < amounts.length; i++) {
+            final double amount = amounts[i];
+            Button b = chip(amountText(amount) + (unitIsGb ? " GB" : " MB"));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    capInput.setText(amountText(amount));
+                    applyCap();
+                }
+            });
+            presetRow.addView(b);
+        }
+    }
+
+    private static String amountText(double v) {
+        if (v == Math.rint(v)) {
+            return String.valueOf((long) v);
+        }
+        return String.valueOf(v);
+    }
+
+    /** [한도 없애기] — 한도를 지운다. */
+    private void clearCap() {
+        new GuardStore(this).setCapBytes(0);
+        if (capInput != null) {
+            capInput.setText("");
+        }
+        if (capHint != null) {
+            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
+            capHint.setTextColor(DIM);
+        }
+        UsbNetService.poke(this);
+        refreshBlock();
+    }
+
+    private void applyCap() {
+        if (capInput == null) {
+            return;
+        }
+        String text = capInput.getText().toString();
+        long bytes = Guard.parseCapBytes(text, unitIsGb);
+        if (bytes < 0) {
+            capHint.setText("숫자로 입력해 주세요 (예: 500 또는 1.5)");
+            capHint.setTextColor(RED);
+            return;
+        }
+        new GuardStore(this).setCapBytes(bytes);
+        if (bytes == 0) {
+            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
+        } else {
+            capHint.setText(Guard.limitLabel(capPeriod) + " " + Guard.bytes(bytes)
+                    + " — 넘으면 자동으로 차단합니다");
+        }
+        capHint.setTextColor(DIM);
+        UsbNetService.poke(this);
+        refreshBlock();
+    }
+
+    // --- 작은 부품 --------------------------------------------------------
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(roundRect(CARD, dp(12), LINE));
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        return c;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(LINE);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        return v;
+    }
+
+    private View spacer(int h) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(h)));
+        return v;
+    }
+
+    private Button toggle(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(4), dp(9), dp(4), dp(9));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private Button chip(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTextColor(TEXT);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(roundRect(0xFF2A3542, dp(18), LINE));
+        b.setPadding(dp(8), dp(7), dp(8), dp(7));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private Button textButton(String label, int color) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTextColor(color);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(roundRect(CARD, dp(8), CARD));
+        b.setPadding(dp(12), dp(7), dp(12), dp(7));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        return b;
     }
 
     // --- 동작 -------------------------------------------------------------
@@ -764,37 +1205,17 @@ public class MainActivity extends Activity {
     private void applyGuard(boolean on) {
         new GuardStore(this).setEnabled(on);
         if (on && new GuardStore(this).allowList().isEmpty()) {
-            capHint.setText("허용할 앱을 하나 이상 체크해 주세요 (지금은 막지 않습니다)");
-            capHint.setTextColor(AMBER);
+            Toast.makeText(this, "허용할 앱을 하나 이상 체크해 주세요 (지금은 막지 않습니다)",
+                    Toast.LENGTH_LONG).show();
         }
         UsbNetService.poke(this);
         refreshBlock();
     }
 
     private void revertSwitch() {
-        switchGuard = true;
+        syncingSwitches = true;
         guardSwitch.setChecked(false);
-        switchGuard = false;
-    }
-
-    private void applyCap() {
-        String text = capInput.getText().toString();
-        long bytes = Guard.parseCapBytes(text, unitIsGb);
-        if (bytes < 0) {
-            capHint.setText("숫자로 입력해 주세요 (예: 500 또는 1.5)");
-            capHint.setTextColor(RED);
-            return;
-        }
-        new GuardStore(this).setCapBytes(bytes);
-        if (bytes == 0) {
-            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
-        } else {
-            capHint.setText(Guard.limitLabel(capPeriod) + " " + Guard.bytes(bytes)
-                    + " — 넘으면 자동으로 차단합니다");
-        }
-        capHint.setTextColor(DIM);
-        UsbNetService.poke(this);
-        refreshBlock();
+        syncingSwitches = false;
     }
 
     @Override
@@ -823,7 +1244,8 @@ public class MainActivity extends Activity {
         io.execute(new Runnable() {
             @Override
             public void run() {
-                final List<Apps.Entry> list = Apps.launchable(getApplicationContext());
+                // 시스템 앱까지 한 번에 받아 두고, `시스템 앱까지 보기` 로 걸러 보여 준다.
+                final List<Apps.Entry> list = Apps.all(getApplicationContext());
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -844,8 +1266,14 @@ public class MainActivity extends Activity {
         String q = filter.trim().toLowerCase(Locale.US);
         List<Apps.Entry> shown = new ArrayList<>();
         for (Apps.Entry e : allApps) {
-            if (allowed.contains(e.pkg)
-                    || q.isEmpty()
+            if (!showSystem && (e.system || !e.launcher)) {
+                // 기본 목록은 러처에 뜨는 일반 앱만(한앱 데이터와 같음).
+                // 허용해 둔 앱은 시스템 앱이어도 보여 준다(해제할 수 있어야 함).
+                if (!allowed.contains(e.pkg)) {
+                    continue;
+                }
+            }
+            if (q.isEmpty()
                     || e.label.toLowerCase(Locale.US).contains(q)
                     || e.pkg.toLowerCase(Locale.US).contains(q)) {
                 shown.add(e);
@@ -865,27 +1293,11 @@ public class MainActivity extends Activity {
         appList.removeAllViews();
         int rows = 0;
         for (Apps.Entry e : shown) {
-            if (rows >= 300) {
+            if (rows >= 400) {
                 break;
             }
             rows++;
-            CheckBox cb = new CheckBox(this);
-            cb.setText(e.label);
-            cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            cb.setTextColor(TEXT);
-            cb.setChecked(allowed.contains(e.pkg));
-            cb.setPadding(dp(2), dp(2), dp(2), dp(2));
-            final String pkg = e.pkg;
-            cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton b, boolean checked) {
-                    new GuardStore(MainActivity.this).setAllowed(pkg, checked);
-                    updateAppCount();
-                    UsbNetService.poke(MainActivity.this);
-                    refreshBlock();
-                }
-            });
-            appList.addView(cb);
+            appList.addView(appRow(e, allowed.contains(e.pkg)));
         }
         if (shown.isEmpty()) {
             appList.addView(textView("해당하는 앱이 없습니다", 12, DIM, false));
@@ -893,14 +1305,69 @@ public class MainActivity extends Activity {
         updateAppCount();
     }
 
+    /** 한 줄 — 아이콘 · 이름 + 패키지명 · 체크박스. 줄 전체를 눌러도 토글된다. */
+    private View appRow(final Apps.Entry e, boolean checked) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+
+        ImageView icon = new ImageView(this);
+        Drawable d = Apps.icon(this, e.pkg);
+        if (d != null) {
+            icon.setImageDrawable(d);
+        }
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        iconLp.setMargins(0, 0, dp(12), 0);
+        row.addView(icon, iconLp);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView label = textView(e.label, 15, TEXT, false);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(label);
+        TextView pkg = textView(e.pkg, 11, DIM, false);
+        pkg.setSingleLine(true);
+        pkg.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(pkg);
+        row.addView(col);
+
+        final CheckBox cb = new CheckBox(this);
+        cb.setChecked(checked);
+        cb.setPadding(0, 0, 0, 0);
+        cb.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean now) {
+                new GuardStore(MainActivity.this).setAllowed(e.pkg, now);
+                updateAppCount();
+                UsbNetService.poke(MainActivity.this);
+                refreshBlock();
+            }
+        });
+        row.addView(cb);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cb.setChecked(!cb.isChecked());
+            }
+        });
+        return row;
+    }
+
     private void updateAppCount() {
         int allowed = new GuardStore(this).allowList().size();
-        int total = allApps.isEmpty() ? 0 : allApps.size();
-        if (total == 0) {
-            appCount.setText("허용 " + allowed + "개");
+        if (appCount == null) {
             return;
         }
-        appCount.setText("허용 " + allowed + "개 · 차단 " + Math.max(0, total - allowed) + "개 (목록 " + total + "개)");
+        appCount.setText("허용 " + allowed + "개"
+                + (allApps.isEmpty() ? "" : " · 목록 " + allApps.size() + "개"));
     }
 
     // --- 갱신 -------------------------------------------------------------
@@ -924,15 +1391,24 @@ public class MainActivity extends Activity {
         if (!running) {
             statusPill.setText("●  대기 중 — " + UsbLink.ORDER_STEP1);
             statusPill.setTextColor(DIM);
+            usbNote.setTextColor(DIM);
+            usbNote.setText(USB_NOTE);
         } else if (linked) {
             statusPill.setText("●  " + UsbNetService.usbStatus);
             statusPill.setTextColor(GREEN);
+            usbNote.setTextColor(DIM);
+            usbNote.setText(USB_NOTE);
         } else if (mode == UsbNetService.ROLE_CLIENT) {
-            statusPill.setText("●  인터넷 받는 중 · " + UsbLink.ORDER_STEP2 + " 하세요");
+            statusPill.setText("●  인터넷 받기 대기 · " + UsbLink.ORDER_STEP2 + " 하세요");
             statusPill.setTextColor(AMBER);
+            usbNote.setTextColor(AMBER);
+            usbNote.setText("케이블이 이어지기 전까지는 이 폰의 와이파이/LTE 가 그대로 동작합니다. "
+                    + "연결되면 그때부터 와이파이 대신 USB 케이블로 통신합니다.");
         } else {
             statusPill.setText("●  인터넷 주는 중 · " + UsbLink.ORDER_STEP2 + " 하세요");
             statusPill.setTextColor(AMBER);
+            usbNote.setTextColor(DIM);
+            usbNote.setText(USB_NOTE);
         }
 
         usbValue.setText(running ? UsbNetService.usbStatus : "미연결");
@@ -974,18 +1450,23 @@ public class MainActivity extends Activity {
             String text = tailLog(150);
             logView.setText(text);
             blockLog.setText(text);
+            // 로그 상자는 자기 스크롤 안에서만 내린다 — 화면 포커스를 옮기지 않으므로
+            // 한도를 저장해도 페이지가 맨 밑으로 튀지 않는다(`fullScroll` 을 쓰지 않는다).
             logScroll.post(new Runnable() {
                 @Override
                 public void run() {
-                    logScroll.fullScroll(View.FOCUS_DOWN);
+                    logScroll.scrollTo(0, Math.max(0, logView.getBottom() - logScroll.getHeight()));
                 }
             });
-            blockLogScroll.post(new Runnable() {
-                @Override
-                public void run() {
-                    blockLogScroll.fullScroll(View.FOCUS_DOWN);
-                }
-            });
+            if (blockTab == TAB_DIAG) {
+                blockLogScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        blockLogScroll.scrollTo(0,
+                                Math.max(0, blockLog.getBottom() - blockLogScroll.getHeight()));
+                    }
+                });
+            }
         }
     }
 
@@ -1201,82 +1682,193 @@ public class MainActivity extends Activity {
     }
 
     private void refreshBlock() {
+        GuardStore store = new GuardStore(this);
+        syncingSwitches = true;
         if (!awaitingGuard) {
-            boolean on = new GuardStore(this).enabled();
-            switchGuard = true;
-            guardSwitch.setChecked(on);
-            switchGuard = false;
+            guardSwitch.setChecked(store.enabled());
         }
+        pauseSwitch.setChecked(store.pauseOnWifi());
+        systemSwitch.setChecked(store.autoAllowSystem());
+        syncingSwitches = false;
         refreshBlockNumbers();
+        updateAppCount();
     }
 
     private void refreshBlockNumbers() {
+        if (blockPill == null) {
+            return;
+        }
         int reason = UsbNetService.guardReason;
         String status = UsbNetService.guardStatus;
         boolean active = UsbNetService.guardActive;
 
-        blockPill.setText("●  " + status);
+        int color;
         if (active) {
-            blockPill.setTextColor(BLUE);
+            color = BLUE;
         } else if (reason == Guard.REASON_USB_CLIENT || reason == Guard.REASON_USB_SERVER
                 || reason == Guard.REASON_WIFI) {
-            blockPill.setTextColor(AMBER);
+            color = AMBER;
         } else if (reason == Guard.REASON_BLOCK_CAP) {
-            blockPill.setTextColor(RED);
+            color = RED;
         } else {
-            blockPill.setTextColor(DIM);
+            color = DIM;
         }
+        blockPill.setText("●  " + status);
+        blockPill.setTextColor(color);
+        blockTitle.setText("●  " + status);
+        blockTitle.setTextColor(color);
+
+        GuardStore store = new GuardStore(this);
+        List<String> user = store.allowList();
+        int allowed = user.size();
+        int total = allApps.size();
+        boolean autoSystem = store.autoAllowSystem();
+
+        blockSummary.setText("허용 앱 " + allowed + "개 · 나머지 앱은 모바일 데이터 차단"
+                + (autoSystem ? " · 시스템 연결 서비스는 자동 허용" : ""));
 
         netValue.setText(UsbNetService.networkLabel);
         guardValue.setText(status);
-        long cap = new GuardStore(this).capBytes();
-        // 한도가 있으면 서비스가 기준에 맞춰 읽은 값을, 없으면 화면이 폴링한 값을 보여 준다.
-        long used = cap > 0 ? UsbNetService.capUsedBytes : todayBytes;
-        todayLabel.setText(Guard.usageLabel(capPeriod));
-        capLabel.setText(Guard.limitLabel(capPeriod));
-        todayValue.setText(usageOk
-                ? Guard.bytes(used)
-                : Guard.bytes(used) + " (부팅 후 누적)");
-
-        capValue.setText(cap > 0 ? Guard.bytes(cap) : "없음");
-        if (cap > 0 && !usageOk) {
-            // 권한이 없으면 부팅 후 누적값이라 사용률을 믿을 수 없다 — 자동 차단도 켜지 않는다.
-            capPctValue.setText("권한 필요");
-            capPctValue.setTextColor(AMBER);
-        } else if (cap > 0) {
-            double pct = Guard.percent(used, cap);
-            int level = Guard.capLevel(used, cap);
-            capPctValue.setText(String.format(Locale.US, "%.1f%%", pct));
-            capPctValue.setTextColor(level == Guard.LEVEL_EXCEEDED ? RED
-                    : level == Guard.LEVEL_CRITICAL ? AMBER
-                    : level == Guard.LEVEL_WARNING ? AMBER : TEXT);
-        } else {
-            capPctValue.setText("-");
-            capPctValue.setTextColor(DIM);
-        }
-
-        int allowed = new GuardStore(this).allowList().size();
-        int total = allApps.size();
         allowValue.setText(total > 0
                 ? allowed + " / " + Math.max(0, total - allowed)
                 : allowed + " / -");
         sysValue.setText(UsbNetService.systemAllowCount + "개");
-
         if (active && nativeOk) {
+            blockDropped.setText("지금까지 막은 패킷 " + Native.blackholePackets() + "개 · "
+                    + size(Native.blackholeBytes()));
             dropValue.setText(size(Native.blackholeBytes()) + "  ("
                     + Native.blackholePackets() + "개)");
         } else {
+            blockDropped.setText("지금 막고 있는 패킷 없음");
             dropValue.setText("-");
         }
 
+        // 진단 — [진단] 탭을 보고 있을 때만 만든다(패키지 조회를 0.5초마다 하지 않게).
+        if (blockTab == TAB_DIAG) {
+            List<String> sys = autoSystem
+                    ? EssentialServices.installed(this)
+                    : Collections.<String>emptyList();
+            List<String> eff = Guard.effective(user, sys);
+            diagExcluded.setText(eff.isEmpty()
+                    ? "제외된 앱 없음 — 허용할 앱을 하나 이상 골라 주세요"
+                    : "제외됨 " + eff.size() + "개\n" + packageLines(eff, 8));
+            if (!autoSystem) {
+                diagAuto.setText("꺼 두었어요 — 시스템 연결 서비스를 자동으로 넣지 않습니다");
+            } else if (sys.isEmpty()) {
+                diagAuto.setText("설치된 필수 연결 서비스가 없습니다");
+            } else {
+                diagAuto.setText("제외됨 " + sys.size() + "개 · 설치된 것만 자동으로 넣었어요\n"
+                        + packageLines(sys, 9));
+            }
+            diagEngine.setText("엔진 v" + ver(nativeOk ? Native.version() : 0)
+                    + " · 외부 크레이트 0개");
+        }
+
+        // 데이터 한도 · 사용량
+        long cap = store.capBytes();
+        long used = capPeriod == Guard.PERIOD_DAILY ? todayBytes : monthBytes;
+        // 한도가 있으면 서비스가 기준에 맞춰 읽은 값을 우선 쓴다(차단 판정과 같은 수).
+        if (cap > 0 && UsbNetService.capBytes == cap
+                && UsbNetService.capPeriod == capPeriod) {
+            used = UsbNetService.capUsedBytes;
+        }
+        String usedText = Guard.bytes(used) + (usageOk ? "" : " (부팅 후 누적)");
+        usageLine.setText((capPeriod == Guard.PERIOD_DAILY ? "오늘 " : "이번 달 ")
+                + usedText + " / " + (cap > 0 ? Guard.bytes(cap) : "한도 없음"));
+        usageToday.setText(Guard.bytes(todayBytes) + (usageOk ? "" : " (부팅 후 누적)"));
+        usageMonth.setText(Guard.bytes(monthBytes) + (usageOk ? "" : " (부팅 후 누적)"));
+        if (cap > 0) {
+            usageRemaining.setText(Guard.bytes(Math.max(0L, cap - used)));
+            if (!usageOk) {
+                // 권한이 없으면 기준 구간이 아니라 부팅 후 누적값 — 사용률을 믿을 수 없다.
+                usagePct.setText("권한 필요");
+                usagePct.setTextColor(AMBER);
+                usageLevel.setText("자동 차단은 켜지 않습니다");
+                usageLevel.setTextColor(AMBER);
+                usageBar.setProgress(0);
+                usageBar.setProgressTintList(ColorStateList.valueOf(AMBER));
+            } else {
+                double pct = Guard.percent(used, cap);
+                int level = Guard.capLevel(used, cap);
+                usagePct.setText(String.format(Locale.US, "%.1f%%", pct));
+                usagePct.setTextColor(levelColor(level));
+                usageLevel.setText(levelLabel(level));
+                usageLevel.setTextColor(levelColor(level));
+                usageBar.setProgress((int) Math.min(100d, Math.max(0d, pct)));
+                usageBar.setProgressTintList(ColorStateList.valueOf(levelColor(level)));
+            }
+        } else {
+            usageRemaining.setText("-");
+            usagePct.setText("한도 없음");
+            usagePct.setTextColor(DIM);
+            usageLevel.setText("한도 없음");
+            usageLevel.setTextColor(DIM);
+            usageBar.setProgress(0);
+            usageBar.setProgressTintList(ColorStateList.valueOf(DIM));
+        }
+        usageSource.setText(usageOk
+                ? "자료: NetworkStatsManager (기기 전체 모바일)"
+                : "자료: 부팅 후 누적값 (정확도 낮음)");
+        usageWarn.setVisibility(usageOk ? View.GONE : View.VISIBLE);
         usageButton.setVisibility(usageOk ? View.GONE : View.VISIBLE);
+
+        capCurrent.setText(cap > 0
+                ? "현재 한도: " + Guard.periodName(capPeriod) + " " + Guard.bytes(cap)
+                : "현재 한도: 없음");
+        capCurrent.setTextColor(cap > 0 ? TEXT : DIM);
+    }
+
+    private int levelColor(int level) {
+        if (level == Guard.LEVEL_EXCEEDED) {
+            return RED;
+        }
+        if (level == Guard.LEVEL_CRITICAL || level == Guard.LEVEL_WARNING) {
+            return AMBER;
+        }
+        if (level == Guard.LEVEL_OK) {
+            return GREEN;
+        }
+        return DIM;
+    }
+
+    private static String levelLabel(int level) {
+        switch (level) {
+            case Guard.LEVEL_EXCEEDED:
+                return "한도 초과";
+            case Guard.LEVEL_CRITICAL:
+                return "거의 다 씀";
+            case Guard.LEVEL_WARNING:
+                return "주의";
+            case Guard.LEVEL_OK:
+                return "여유";
+            default:
+                return "한도 없음";
+        }
+    }
+
+    /** 진단 카드에 넣을 "· 이름 (패키지)" 줄 — 너무 길어지지 않게 max 개까지만. */
+    private String packageLines(List<String> pkgs, int max) {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (String p : pkgs) {
+            if (n >= max) {
+                sb.append("\n… 외 ").append(pkgs.size() - max).append("개");
+                break;
+            }
+            if (n > 0) {
+                sb.append('\n');
+            }
+            sb.append("· ").append(Apps.labelOf(this, p)).append(" (").append(p).append(')');
+            n++;
+        }
+        return sb.toString();
     }
 
     private void syncCapInput() {
         long cap = new GuardStore(this).capBytes();
         if (cap <= 0) {
             capInput.setText("");
-            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
+            capHint.setText("");
             capHint.setTextColor(DIM);
             return;
         }

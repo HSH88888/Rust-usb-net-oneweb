@@ -294,6 +294,8 @@ pub extern "C" fn Java_com_hsh_usbnet_Native_decide(
     enabled: u8,
     cap_exceeded: u8,
     allowlist: i32,
+    // `와이파이에서는 멈추기`(기본 켜짐) — jboolean 도 unsigned char 다.
+    pause_on_wifi: u8,
 ) -> i32 {
     let input = Input {
         session: Session::from_i32(session),
@@ -301,6 +303,7 @@ pub extern "C" fn Java_com_hsh_usbnet_Native_decide(
         enabled: enabled != 0,
         cap_exceeded: cap_exceeded != 0,
         allowlist: allowlist.max(0) as usize,
+        pause_on_wifi: pause_on_wifi != 0,
     };
     let (tunnel, reason) = firewall::decide(&input);
     firewall::pack(tunnel, reason)

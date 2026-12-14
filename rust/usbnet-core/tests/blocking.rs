@@ -22,6 +22,7 @@ fn input(kind: NetworkKind, enabled: bool, allowlist: usize) -> Input {
         enabled,
         cap_exceeded: false,
         allowlist,
+        pause_on_wifi: true,
     }
 }
 
@@ -42,6 +43,11 @@ fn service_walkthrough_matches_the_intended_states() {
         mode(&input(NetworkKind::Cellular, true, 4)),
         (Tunnel::Blackhole, Reason::BlockCellular)
     );
+
+    // 2-1) `와이파이에서는 멈추기` 를 꺼 두었으면 와이파이에서도 블랙홀(사유만 다름).
+    let mut no_pause = input(NetworkKind::Wifi, true, 4);
+    no_pause.pause_on_wifi = false;
+    assert_eq!(mode(&no_pause), (Tunnel::Blackhole, Reason::BlockWifi));
 
     // 3) 그 상태에서 USB 인터넷 받기를 켜면 USB 터널이 차단을 대신한다.
     let mut usb_client = input(NetworkKind::Cellular, true, 4);

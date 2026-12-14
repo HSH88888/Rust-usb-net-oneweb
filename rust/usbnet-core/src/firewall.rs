@@ -13,7 +13,8 @@
 //!    으로 하므로 VPN 이 필요 없고, 차단 VPN(특히 한도 초과로 0.0.0.0/0 을 덮은 것)이
 //!    켜진 채 남아 있으면 USB 인터넷 공유와 간섭한다. 사유는 `USB 주는 중` 으로 남기고,
 //!    `stopUsb` 뒤 `reapply` 가 부르면 5번 규칙으로 자동 복원된다.
-//! 5. 회선별: 연결 없음 → 없음, 와이파이 → 없음(자동 해제), 모바일(또는 기타) → 블랙홀.
+//! 5. 회선별: 연결 없음 → 없음, 와이파이 → 없음(자동 해제, `와이파이에서는 멈추기` 가
+//!    꺼져 있으면 블랙홀), 모바일(또는 기타) → 블랙홀.
 //!    모바일에서 오늘 한도를 넘었으면 사유만 `한도 초과` 로 남긴다(결과는 같은 블랙홀).
 
 /// 현재 인터넷 회선 종류. 값은 Java `Networks.KIND_*` 와 같아야 한다.
@@ -88,6 +89,8 @@ pub enum Reason {
     BlockOther = 8,
     /// USB 인터넷 주는 중 — 차단 VPN 을 USB 가 끝날 때까지 미룬다.
     UsbServer = 9,
+    /// 와이파이까지 차단 — 사용자가 `와이파이에서는 멈추기` 를 꺼 두었을 때.
+    BlockWifi = 10,
 }
 
 impl Reason {
@@ -102,6 +105,7 @@ impl Reason {
             7 => Reason::BlockCap,
             8 => Reason::BlockOther,
             9 => Reason::UsbServer,
+            10 => Reason::BlockWifi,
             _ => Reason::Idle,
         }
     }
@@ -116,6 +120,8 @@ pub struct Input {
     pub cap_exceeded: bool,
     /// VPN 에서 빼 줄 패키지 수(사용자가 고른 앱 + 설치된 필수 시스템 서비스).
     pub allowlist: usize,
+    /// `와이파이에서는 멈추기`(기본 켜짐). 켜져 있으면 와이파이에서 차단 VPN 을 내린다.
+    pub pause_on_wifi: bool,
 }
 
 impl Default for Input {
@@ -126,6 +132,7 @@ impl Default for Input {
             enabled: false,
             cap_exceeded: false,
             allowlist: 0,
+            pause_on_wifi: true,
         }
     }
 }
@@ -147,7 +154,15 @@ pub fn decide(input: &Input) -> (Tunnel, Reason) {
     }
     match input.kind {
         NetworkKind::None => (Tunnel::None, Reason::NoNetwork),
-        NetworkKind::Wifi => (Tunnel::None, Reason::Wifi),
+        // 와이파이에서는 멈추기가 켜져 있으면 차단 VPN 을 내린다(기본). 꺼 두었으면
+        // 와이파이에서도 모바일과 같이 막는다 — 사유만 `와이파이까지 차단` 으로 남긴다.
+        NetworkKind::Wifi => {
+            if input.pause_on_wifi {
+                (Tunnel::None, Reason::Wifi)
+            } else {
+                (Tunnel::Blackhole, Reason::BlockWifi)
+            }
+        }
         NetworkKind::Cellular => {
             if input.cap_exceeded {
                 (Tunnel::Blackhole, Reason::BlockCap)
@@ -249,6 +264,7 @@ mod tests {
             enabled,
             cap_exceeded: false,
             allowlist,
+            pause_on_wifi: true,
         }
     }
 
@@ -279,6 +295,19 @@ mod tests {
 
     #[test]
     fn wifi_releases_the_tunnel() {
+        assert_eq!(
+            decide(&input(NetworkKind::Wifi, true, 2)),
+            (Tunnel::None, Reason::Wifi)
+        );
+    }
+
+    #[test]
+    fn wifi_blocks_too_when_pause_on_wifi_is_off() {
+        // `와이파이에서는 멈추기` 를 끄면 와이파이에서도 막는다(사유는 따로).
+        let mut i = input(NetworkKind::Wifi, true, 2);
+        i.pause_on_wifi = false;
+        assert_eq!(decide(&i), (Tunnel::Blackhole, Reason::BlockWifi));
+        // 기본값(켜짐)은 그대로 와이파이에서 내린다.
         assert_eq!(
             decide(&input(NetworkKind::Wifi, true, 2)),
             (Tunnel::None, Reason::Wifi)
@@ -369,6 +398,7 @@ mod tests {
                 Reason::BlockCap,
                 Reason::BlockOther,
                 Reason::UsbServer,
+                Reason::BlockWifi,
             ] {
                 assert_eq!(unpack(pack(t, r)), (t, r));
             }
