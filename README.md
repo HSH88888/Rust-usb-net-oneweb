@@ -102,6 +102,29 @@
 * 패키지 정보를 못 읽는 예외 상황에서는 코어 버전(`Native.version()`, `2_00_06` → `v2.0.6`)
   으로 대신 채웁니다.
 
+**v2.0.7** 은 USB 로 받은 APK 를 **서명 검증 후 Download 폴더에 저장**하는 방식으로 바꿨습니다.
+설치 화면을 앱이 직접 열지 않으므로 `REQUEST_INSTALL_PACKAGES` 권한과 `ApkProvider` 가 사라졌습니다.
+
+* **먼저 검증, 그다음 안내** — 다 받으면(`크기 + CRC32` 통과) 패키지 이름(`com.hsh.usbnet`)과
+  **서명 인증서 SHA-256 지문**을 `PackageManager.getPackageArchiveInfo(GET_SIGNING_CERTIFICATES)`
+  로 읽어 지금 실행 중인 내 앱과 **100% 같은지** 확인합니다. 다르면 임시 파일을 바로 지우고
+  팝업을 띄우지 않으며 로그에 `[경고] 받은 APK 검증 실패 — …` 만 남깁니다.
+* **버전이 다르면 3버튼 팝업** — 통과하면
+  `상대 폰과 버전이 다릅니다(v2.0.7). Download 폴더에 저장하거나 GitHub에서 내려받을 수 있습니다.`
+  와 함께 **[Download 저장]** · **[GitHub 열기]** · **[나중에]** 를 띄웁니다.
+  * **[Download 저장]** — `MediaStore.Downloads`(Android 10+) 또는
+    `Environment.getExternalStoragePublicDirectory(DOWNLOADS)`(Android 8~9)에
+    `RustUsbNet-v2.0.7.apk` 로 저장합니다. 같은 이름이 있으면 지우고 덮어쓰고(지울 수 없으면
+    `(1)` 을 붙인 고유 이름), `Download/RustUsbNet-v2.0.7.apk 저장 완료 — 파일 관리자에서
+    실행해 설치하세요` 토스트·로그를 남깁니다.
+  * **[GitHub 열기]** — `https://github.com/HSH88888/Rust-usb-net-oneweb/releases/tag/v2.0.7`
+    (버전을 모르면 `…/releases`) 를 브라우저로 엽니다.
+  * **[나중에]** — 아무 것도 하지 않고 전송 상태만 되돌립니다.
+* **권한·구성 정리** — `REQUEST_INSTALL_PACKAGES` 삭제(설치 화면을 열지 않으므로),
+  `ApkProvider`(`ContentProvider`) 삭제, 받은 APK 가 오가는 경로는 새 클래스
+  `ApkInbox.java` 가 맡습니다(임시 파일 위치·검증·Download 저장). Android 8~9 에서만
+  `WRITE_EXTERNAL_STORAGE`(`maxSdkVersion=28`)를 씁니다.
+
 ## 어떻게 동작하나
 
 ### 1) USB 인터넷 (v1.0.3 그대로)
@@ -156,14 +179,16 @@
 * 인터넷 유지용 시스템 서비스 9종(GMS·GSF·NetworkStack·Captive Portal·다운로드 관리자·WebView) 중
   **설치된 것만** 자동으로 VPN 에서 뺍니다. Play 스토어와 다른 사용자 앱은 사용자가 고르지 않으면 계속 막습니다.
 
-### 3) 앱(APK) USB 업데이트 (v2.0.3)
+### 3) 앱(APK) USB 업데이트 (v2.0.3 → v2.0.7 서명 검증 + Download 저장)
 
 ```
 [상위 버전 폰]                                        [하위 버전 폰]
 내 APK(sourceDir) ──► APK_OFFER(app_ver,total) ──►  자바가 미리 연 파일(fd)
                       APK_CHUNK(32KB) × N       ──►  파일에 쓰며 CRC32 누적
                       APK_DONE(total, crc32)    ──►  크기·CRC 누적값 검증 → RECEIVED
-                                                      └─ 설치 확인 → ApkProvider URI → 설치 화면
+                                                      └─ 패키지명 + 서명 SHA-256 검증
+                                                         └─ 3버튼 팝업(저장 / GitHub / 나중에)
+                                                            └─ Download/RustUsbNet-vX.X.X.apk
 ```
 
 * 두 폰이 이어지면 HELLO 로 상대 앱 버전을 알아봅니다(`peer_app_ver`). 상대가 구버전이면
@@ -171,8 +196,9 @@
   (인터넷 중계와 같은 `LinkWriter` 를 공유하므로 터널도 계속 돕니다).
 * 받는 폰은 자바가 엔진 시작 전에 연 파일(`cache/updates/RustUsbNet-update.apk`)의 **fd** 를
   네이티브에 넘기고, Rust 가 그 fd 에 차례로 씁니다. 검증(크기 + CRC32)이 끝나야 완료입니다.
-* 설치 화면에는 `ApkProvider`(`content://com.hsh.usbnet.apk/…`)의 URI 로 읽기 권한만 넘깁니다
-  (AndroidX `FileProvider` 없이 `openFile()` + `query()` 만).
+* 받은 APK 는 **패키지명·서명(인증서 SHA-256)이 내 앱과 같을 때만** 저장을 권합니다.
+  통과하면 `Download/RustUsbNet-vX.X.X.apk` 로 저장만 하고, 설치는 사용자가 파일 관리자에서
+  실행해 직접 합니다(앱이 설치 화면을 열지 않으므로 설치 권한이 필요 없습니다).
 
 ## 쓰는 법
 1. 두 폰 모두에 APK 를 설치합니다.
@@ -189,10 +215,15 @@
    * `[진단]` — VPN 제외 목록·자동 허용 서비스·버린 패킷·엔진 버전과 상태 로그(**로그 복사**).
 4. 끊을 때는 **[중지]**. 케이블이 잠깐 뽑혔다 다시 꽂히면 **1초 뒤 자동으로 다시 붙습니다**(중복 연결 없이).
 5. **앱 업데이트** — 두 폰이 이어지면 상대 앱 버전을 자동으로 확인합니다.
-   * 상대가 구버전이면 화면이 보낼지 묻고, **[보내기]** 로 내 APK(약 300KB)를 USB 로 넘깁니다.
+   * 상대가 구버전이면 팝업이 뜨고 **[보내기]** 로 내 APK(약 330KB)를 USB 로 넘깁니다
+     (같은 팝업의 **[GitHub 열기]** 로 릴리스 페이지를 열 수도 있습니다).
      전송 중에는 `앱 업데이트` 줄에 진행률이 보입니다.
-   * 받는 폰은 검증이 끝나면 설치할지 묻습니다. 처음 한 번은
-     `설정 → 앱 → 특별한 접근 → 출처를 알 수 없는 앱 설치` 에서 RustUsbNet 을 허용해야 합니다.
+   * 받는 폰은 받은 파일의 **패키지명·서명을 검증**한 뒤
+     `상대 폰과 버전이 다릅니다(vX.X.X). Download 폴더에 저장하거나 GitHub에서 내려받을 수 있습니다.`
+     를 띄웁니다. **[Download 저장]** 을 누르면 `Download/RustUsbNet-vX.X.X.apk` 로 저장되고,
+     파일 관리자에서 그 파일을 눌러 설치하면 됩니다(처음 한 번은
+     `설정 → 앱 → 특별한 접근 → 출처를 알 수 없는 앱 설치` 에서 파일 관리자를 허용해야 합니다).
+     서명이 내 앱과 다르면 저장하지 않고 로그에만 경고를 남깁니다.
 
 ## 화면
 
@@ -210,7 +241,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.6.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.7.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 
@@ -244,7 +275,7 @@ cd rust && cargo test --offline
 | `BIND_VPN_SERVICE`(서비스) | `VpnService` — 사용자가 동의 |
 | `PACKAGE_USAGE_STATS` | 오늘 모바일 사용량(`NetworkStatsManager`). 설정에서 직접 켜야 함 |
 | `QUERY_ALL_PACKAGES` | 허용 앱 목록(Android 11+ 에서 전체 목록) |
-| `REQUEST_INSTALL_PACKAGES` | 받은 APK 로 이 앱을 업데이트(설치 화면 열기) |
+| `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion=28`) | 받은 APK 를 Download 폴더에 저장(Android 8~9 에서만; 10+ 는 MediaStore 라 불필요) |
 
 ## 확인된 한계
 
@@ -257,8 +288,9 @@ cd rust && cargo test --offline
 * 차단은 **허용 목록 방식**입니다 — 허용하지 않은 앱은 응답이 없어 시간 초과로 실패합니다(의도된 동작).
 * 앱(APK) 전송은 **양쪽 모두 v2.0.3 이상**이어야 합니다(그 전 버전은 `APK_*` 프레임을 모릅니다).
   한쪽만 v2.0.3 이면 그 폰이 구버전 폰에 보내 줄 수는 있습니다(받는 쪽은 구버전이라 적용은 안 됨).
-* 받은 APK 설치는 처음 한 번 **출처를 알 수 없는 앱 설치** 허용이 필요합니다.
-  설치 화면은 안드로이드 기본 패키지 설치 프로그램이 띄웁니다(서명이 같은 키여야 업데이트로 설치됩니다).
+* 받은 APK 설치는 처음 한 번 **출처를 알 수 없는 앱 설치** 허용이 필요합니다 — 다만 이제는
+  RustUsbNet 이 아니라 **파일 관리자**에 그 허용을 해 주면 됩니다(RustUsbNet 은 설치 화면을 열지 않습니다).
+  저장된 파일을 눌러 설치하므로, 서명이 같은 키여야 업데이트로 덮어 설치됩니다.
 
 ## 구조
 
@@ -287,7 +319,7 @@ app/java/com/hsh/usbnet/
   Apps.java            설치된 앱 목록
   EssentialServices.java  인터넷 유지용 시스템 서비스 9종
   Native.java          JNI 선언
-  ApkProvider.java     받은 APK 를 설치 프로그램에 넘기는 최소 ContentProvider
+  ApkInbox.java        받은 APK 임시 보관·패키지명/서명 검증·Download 폴더 저장
 ```
 
 ## 라이선스

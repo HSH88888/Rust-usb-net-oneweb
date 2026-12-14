@@ -288,12 +288,12 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private void prepareApkTarget() {
         ParcelFileDescriptor pfd = null;
         try {
-            File dir = ApkProvider.dir(this);
+            File dir = ApkInbox.dir(this);
             if (!dir.isDirectory() && !dir.mkdirs()) {
                 AppLog.add("APK 받을 폴더를 만들지 못했습니다");
                 return;
             }
-            File target = new File(dir, ApkProvider.INCOMING);
+            File target = new File(dir, ApkInbox.INCOMING);
             pfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_CREATE
                     | ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_TRUNCATE);
             int rc = Native.setApkRecvFd(pfd.getFd());

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hsh.usbnet"
-    android:versionCode="12"
-    android:versionName="2.0.6">
+    android:versionCode="13"
+    android:versionName="2.0.7">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -15,8 +15,10 @@
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <!-- 설치된 앱 목록(허용 앱 고르기). Android 11+ 에서 전체 목록을 보려면 필요하다. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
-    <!-- 받은 APK 로 내 앱을 업데이트(설치 화면 열기)하려면 필요하다. -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 받은 APK 를 Download 폴더에 저장(Android 8~9 는 공용 폴더 쓰기 권한이 필요하다). -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <queries>
         <intent>
@@ -69,16 +71,5 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="USB-C 인터넷 공유 터널 유지 및 데이터 차단" />
         </service>
-
-        <!--
-            받은 APK 를 패키지 설치 프로그램에 넘겨 주는 최소 ContentProvider(순수 자바).
-            AndroidX FileProvider 를 쓰지 않는다. 내보내지 않고(exported=false),
-            URI 로 받은 읽기 권한(FLAG_GRANT_READ_URI_PERMISSION)만으로 설치 프로그램이 읽는다.
-        -->
-        <provider
-            android:name="com.hsh.usbnet.ApkProvider"
-            android:authorities="com.hsh.usbnet.apk"
-            android:exported="false"
-            android:grantUriPermissions="true" />
     </application>
 </manifest>

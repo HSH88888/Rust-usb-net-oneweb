@@ -58,6 +58,12 @@ public class MainActivity extends Activity {
 
     private static final int REQ_VPN = 1001;
     private static final int REQ_GUARD_VPN = 1002;
+    /** Download 폴더에 APK 를 쓰기 위한 저장소 권한(Android 8~9 에서만). */
+    private static final int REQ_WRITE_DOWNLOAD = 1003;
+
+    /** 릴리스 페이지 — 받은 APK 를 저장하지 않았을 때 같은 버전을 손으로 받을 곳. */
+    private static final String RELEASES_PAGE =
+            "https://github.com/HSH88888/Rust-usb-net-oneweb/releases";
 
     private static final int TAB_USB = 0;
     private static final int TAB_BLOCK = 1;
@@ -179,6 +185,8 @@ public class MainActivity extends Activity {
     private boolean apkDialogShowing = false;
     /** 지난 화면 주기의 APK 전송 상태(받음 완료 순간을 한 번만 잡으려고). */
     private int lastApkState = -1;
+    /** 저장소 권한을 물어 둔 동안 기억하는 저장 파일 이름(Android 8~9). */
+    private String pendingDownloadName = null;
     private boolean usageOk = false;
     private long todayBytes = 0;
     private long monthBytes = 0;
@@ -1501,7 +1509,8 @@ public class MainActivity extends Activity {
      * <ul>
      *   <li>상대 앱이 **내 앱보다 구버전**이면 "지금 내 앱을 USB로 보낼까요?" 를 묻고,
      *       [보내기]를 누르면 내 설치 파일(`sourceDir`)의 fd 를 네이티브에 넘긴다.</li>
-     *   <li>상대가 보내 준 APK 를 받아 검증을 마치면(RECEIVED) "설치할까요?" 를 묻는다.</li>
+     *   <li>상대가 보내 준 APK 를 받아 크기·CRC32 검증을 마치면(RECEIVED) {@link #askSaveReceived()} 가
+     *       **패키지명·서명**을 한 번 더 확인하고 `Download 폴더에 저장할까요?` 를 묻는다.</li>
      * </ul>
      */
     private void refreshApk(boolean running, int peerVer) {
@@ -1523,10 +1532,10 @@ public class MainActivity extends Activity {
             apkValue.setText("보냄 완료 — v" + ver(Native.apkAppVer()));
             apkValue.setTextColor(GREEN);
         } else if (state == Native.APK_RECEIVED) {
-            apkValue.setText("받음 완료 — v" + ver(Native.apkAppVer()) + " (설치 대기)");
+            apkValue.setText("받음 완료 — v" + ver(Native.apkAppVer()) + " (저장 대기)");
             apkValue.setTextColor(GREEN);
             if (justReceived) {
-                askInstall();
+                askSaveReceived();
             }
         } else if (state == Native.APK_FAILED) {
             apkValue.setText("실패 — " + apkErrorText(Native.apkError()));
@@ -1553,12 +1562,19 @@ public class MainActivity extends Activity {
         apkDialogShowing = true;
         new AlertDialog.Builder(this)
                 .setTitle("상대 폰 앱 업데이트")
-                .setMessage("상대 폰 앱(v" + ver(peerVer) + ")이 구버전입니다. 지금 내 앱(v"
-                        + ver(Native.version()) + ")을 USB로 보낼까요?")
+                .setMessage("상대 폰 앱(v" + ver(peerVer) + ")이 내 앱(v"
+                        + ver(Native.version()) + ")보다 구버전입니다. 내 앱을 USB로 보내거나 "
+                        + "GitHub 릴리스에서 받아 상대 폰에 설치할 수 있습니다.")
                 .setPositiveButton("보내기", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
                         sendMyApk();
+                    }
+                })
+                .setNeutralButton("GitHub 열기", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        openReleases(ver(Native.version()));
                     }
                 })
                 .setNegativeButton("나중에", null)
@@ -1598,21 +1614,52 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 상대가 보내 준 새 버전을 받았으면 설치할지 묻는다. */
-    private void askInstall() {
+    /**
+     * 상대가 보내 준 새 버전을 받았으면 — **서명·패키지명을 먼저 검증**하고, 통과했을 때만
+     * `Download 폴더에 저장하거나 GitHub에서 내려받을 수 있습니다` 를 세 버튼과 함께 묻는다.
+     *
+     * <p>검증이 실패하면(패키지 이름이 다르거나, 서명 인증서 SHA-256 이 내 앱과 다르거나,
+     * APK 로 읽히지 않으면) 임시 파일을 곧바로 지우고 **아무 것도 묻지 않는다** — 로그에만
+     * 경고를 남긴다. 그런 파일은 같은 키가 아니라 어차피 덮어 설치되지 않고, 사용자를 헛수고시킬
+     * 뿐이다.</p>
+     */
+    private void askSaveReceived() {
         if (apkDialogShowing || isFinishing()) {
             return;
         }
-        final int v = Native.apkAppVer();
-        AppLog.add("새 앱 v" + ver(v) + " 수신 완료 — 설치 여부를 묻습니다");
+        final File incoming = ApkInbox.incoming(this);
+        String bad = ApkInbox.verify(this);
+        if (bad != null) {
+            boolean gone = incoming.delete();
+            AppLog.add("[경고] 받은 APK 검증 실패 — " + bad + " · 임시 파일을 지웠습니다"
+                    + (gone ? "" : " (지우지 못했습니다)"));
+            Toast.makeText(this, "받은 파일이 이 앱과 서명이 달라 저장하지 않았습니다", Toast.LENGTH_LONG).show();
+            resetApkState();
+            return;
+        }
+        String got = ApkInbox.receivedVersion(this);
+        if (got == null || got.isEmpty()) {
+            got = ver(Native.apkAppVer());
+        }
+        final String v = got;
+        final String fileName = "RustUsbNet-v" + v + ".apk";
+        AppLog.add("받은 APK 검증 통과 — 패키지 " + getPackageName() + " · 서명 SHA-256 "
+                + ApkInbox.shortDigest(ApkInbox.receivedDigest(this)) + " 일치 · " + size(incoming.length()));
         apkDialogShowing = true;
         new AlertDialog.Builder(this)
-                .setTitle("앱 업데이트")
-                .setMessage("새 버전(v" + ver(v) + ")을 받았습니다. 설치할까요?")
-                .setPositiveButton("설치", new android.content.DialogInterface.OnClickListener() {
+                .setTitle("앱 버전 다름")
+                .setMessage("상대 폰과 버전이 다릅니다(v" + v + "). Download 폴더에 저장하거나 "
+                        + "GitHub에서 내려받을 수 있습니다.")
+                .setPositiveButton("Download 저장", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
-                        installApk("RustUsbNet-v" + ver(v) + ".apk");
+                        saveApk(fileName);
+                    }
+                })
+                .setNeutralButton("GitHub 열기", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        openReleases(v);
                     }
                 })
                 .setNegativeButton("나중에", null)
@@ -1620,49 +1667,119 @@ public class MainActivity extends Activity {
                     @Override
                     public void onDismiss(android.content.DialogInterface d) {
                         apkDialogShowing = false;
+                        resetApkState();
                     }
                 })
                 .show();
     }
 
+    /** 전송이 끝난 상태를 IDLE 로 되돌린다 — 같은 상대에게 다시 물을 수 있게. */
+    private void resetApkState() {
+        if (nativeOk) {
+            Native.apkReset();
+        }
+        lastApkState = -1;
+    }
+
+    /** `RustUsbNet-v2.0.7.apk` → `2.0.7`. */
+    static String versionPart(String fileName) {
+        int a = fileName.indexOf("-v");
+        int b = fileName.lastIndexOf('.');
+        if (a < 0 || b <= a || b >= fileName.length()) {
+            return "";
+        }
+        return fileName.substring(a + 2, b);
+    }
+
     /**
-     * 받은 APK 를 설치 화면으로 넘긴다.
+     * GitHub 릴리스 페이지를 브라우저로 연다 — 태그가 있으면 그 버전, 없으면 릴리스 목록.
      *
-     * <p>출처를 알 수 없는 앱 설치가 꺼져 있으면 먼저 설정 화면으로 안내한다(Android 8+).
-     * 설치 프로그램은 다른 앱이라 우리 캐시 파일을 직접 못 읽는다 — {@link ApkProvider} URI 로
-     * 읽기 권한을 넘긴다.</p>
+     * <p>USB 로 못 받았거나 저장을 건너뛴 경우에도 같은 버전을 손으로 받을 수 있게.</p>
      */
-    private void installApk(String displayName) {
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("설치 허용이 필요합니다")
-                    .setMessage("이 앱이 출처를 알 수 없는 앱을 설치하도록 허용해야 합니다.\n"
-                            + "설정에서 RustUsbNet 을 허용한 뒤 다시 [설치]를 눌러 주세요.")
-                    .setPositiveButton("설정 열기", new android.content.DialogInterface.OnClickListener() {
-                        @Override
-                        public void onClick(android.content.DialogInterface d, int which) {
-                            try {
-                                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                        Uri.parse("package:" + getPackageName())));
-                            } catch (Exception e) {
-                                AppLog.add("설치 허용 설정을 열지 못했습니다: " + e);
-                            }
-                        }
-                    })
-                    .setNegativeButton("닫기", null)
-                    .show();
+    private void openReleases(String version) {
+        String tag = RELEASES_PAGE + "/tag/v" + version;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
+                    version == null || version.isEmpty() ? RELEASES_PAGE : tag)));
+            AppLog.add("GitHub 릴리스 페이지를 엽니다 — "
+                    + (version == null || version.isEmpty() ? RELEASES_PAGE : tag));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_PAGE)));
+                AppLog.add("GitHub 릴리스 목록을 엽니다 — " + RELEASES_PAGE);
+            } catch (Exception e2) {
+                AppLog.add("브라우저를 열지 못했습니다: " + e2);
+                Toast.makeText(this, "브라우저를 열지 못했습니다", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    /**
+     * 받은 APK 를 Download 폴더에 저장한다(검증은 이미 통과한 상태).
+     *
+     * <p>Android 8~9 에서는 공용 폴더 쓰기 권한이 필요해 먼저 권한을 묻고, 허용되면 이어서 저장한다.
+     * 파일 복사는 IO 스레드에서 하고 결과만 화면 스레드로 되돌린다.</p>
+     */
+    private void saveApk(final String fileName) {
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingDownloadName = fileName;
+            AppLog.add("Download 폴더에 쓰려면 저장소 권한이 필요합니다 — 권한을 묻습니다");
+            requestPermissions(new String[] {"android.permission.WRITE_EXTERNAL_STORAGE"},
+                    REQ_WRITE_DOWNLOAD);
             return;
         }
-        Intent i = new Intent(Intent.ACTION_VIEW);
-        i.setDataAndType(ApkProvider.uriFor(ApkProvider.INCOMING, displayName),
-                "application/vnd.android.package-archive");
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            startActivity(i);
-            AppLog.add("설치 화면을 엽니다 — " + displayName);
-        } catch (Exception e) {
-            AppLog.add("설치 화면을 열지 못했습니다: " + e);
-            Toast.makeText(this, "설치 화면을 열지 못했습니다", Toast.LENGTH_SHORT).show();
+        AppLog.add("받은 APK 를 Download 폴더에 저장합니다 — " + fileName);
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                String saved = null;
+                String err = null;
+                try {
+                    saved = ApkInbox.saveToDownloads(MainActivity.this, fileName);
+                } catch (Exception e) {
+                    err = String.valueOf(e);
+                }
+                final String ok = saved;
+                final String no = err;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (ok != null) {
+                            String note = ok + " 저장 완료 — 파일 관리자에서 실행해 설치하세요";
+                            AppLog.add(note);
+                            Toast.makeText(MainActivity.this, note, Toast.LENGTH_LONG).show();
+                        } else {
+                            AppLog.add("Download 폴더에 저장하지 못했습니다 — " + no
+                                    + " · GitHub 릴리스에서 내려받으세요");
+                            Toast.makeText(MainActivity.this,
+                                    "저장하지 못했습니다 — GitHub에서 내려받으세요", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+            int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_WRITE_DOWNLOAD) {
+            return;
+        }
+        String name = pendingDownloadName;
+        pendingDownloadName = null;
+        if (grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (name != null) {
+                saveApk(name);
+            }
+        } else if (name != null) {
+            AppLog.add("저장소 권한이 거부되어 Download 폴더에 저장하지 못했습니다 — "
+                    + "GitHub 릴리스에서 내려받으세요");
+            Toast.makeText(this, "저장 권한이 없어 저장하지 못했습니다", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -2031,7 +2148,7 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    /** 화면에 붙일 앱 버전 — `PackageManager` 의 `versionName` 을 읽어 `v2.0.6` 형태로 만든다. */
+    /** 화면에 붙일 앱 버전 — `PackageManager` 의 `versionName` 을 읽어 `v2.0.7` 형태로 만든다. */
     private String versionLabel() {
         try {
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -2042,7 +2159,7 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             // 패키지 정보를 못 읽으면 아래 대체 경로로 넘어간다.
         }
-        // 마지막 대체 — 코어 버전(Native.version())에서 만든다. 2_00_06 → v2.0.6.
+        // 마지막 대체 — 코어 버전(Native.version())에서 만든다. 2_00_07 → v2.0.7.
         try {
             return "v" + crate_version_text(Native.version());
         } catch (Throwable t) {
@@ -2050,7 +2167,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 코어 숫자 버전(20006)을 `2.0.6` 으로. */
+    /** 코어 숫자 버전(20007)을 `2.0.7` 으로. */
     private static String crate_version_text(int v) {
         if (v <= 0) {
             return "?";
