@@ -1,6 +1,9 @@
 package com.hsh.usbnet;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -24,6 +27,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -352,9 +356,7 @@ public class MainActivity extends Activity {
         buttons.addView(stop, weight(1f));
         root.addView(buttons);
 
-        TextView logTitle = textView("상태 로그", 12, DIM, true);
-        logTitle.setPadding(0, dp(6), 0, dp(4));
-        root.addView(logTitle);
+        addLogHeader(root, 6);
 
         logView = textView("", 11, 0xFFB6C7D3, false);
         logView.setTypeface(Typeface.MONOSPACE);
@@ -576,9 +578,7 @@ public class MainActivity extends Activity {
         appsCard.addView(appList);
         root.addView(appsCard, matchWidth(0, dp(2), 0, dp(2)));
 
-        TextView logTitle = textView("상태 로그", 12, DIM, true);
-        logTitle.setPadding(0, dp(8), 0, dp(4));
-        root.addView(logTitle);
+        addLogHeader(root, 8);
         blockLog = textView("", 11, 0xFFB6C7D3, false);
         blockLog.setTypeface(Typeface.MONOSPACE);
         blockLog.setTextIsSelectable(true);
@@ -986,6 +986,73 @@ public class MainActivity extends Activity {
         paintUnits();
         capHint.setText("일일 한도 " + Guard.bytes(cap) + " — 넘으면 자동으로 차단합니다");
         capHint.setTextColor(DIM);
+    }
+
+    // --- 상태 로그 복사 ----------------------------------------------------
+
+    /** `상태 로그` 제목과 그 오른쪽 `[로그 복사]` 버튼을 한 줄로 붙인다. */
+    private void addLogHeader(LinearLayout parent, int topPad) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, dp(topPad), 0, dp(4));
+
+        TextView title = textView("상태 로그", 12, DIM, true);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+
+        Button copy = new Button(this);
+        copy.setText("로그 복사");
+        copy.setAllCaps(false);
+        copy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        copy.setTextColor(TEXT);
+        copy.setTypeface(Typeface.DEFAULT_BOLD);
+        copy.setBackground(roundRect(0xFF223040, dp(8), LINE));
+        copy.setPadding(dp(12), dp(7), dp(12), dp(7));
+        copy.setMinWidth(0);
+        copy.setMinimumWidth(0);
+        copy.setMinHeight(0);
+        copy.setMinimumHeight(0);
+        copy.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyLog();
+            }
+        });
+        header.addView(copy, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        parent.addView(header);
+    }
+
+    /** 지금까지 쌓인 상태 로그 전체(최근 300줄)를 클립보드로 복사한다. */
+    private void copyLog() {
+        String[] lines = AppLog.snapshot();
+        if (lines.length == 0) {
+            Toast.makeText(this, "복사할 로그가 없습니다", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append(lines[i]);
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                Toast.makeText(this, "로그를 복사하지 못했습니다", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            cm.setPrimaryClip(ClipData.newPlainText("RustUsbNet 로그", sb.toString()));
+            Toast.makeText(this, "로그 " + lines.length + "줄이 복사되었습니다",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            AppLog.add("로그를 복사하지 못했습니다: " + e);
+            Toast.makeText(this, "로그를 복사하지 못했습니다", Toast.LENGTH_SHORT).show();
+        }
     }
 
     // --- 작은 도우미 -------------------------------------------------------
