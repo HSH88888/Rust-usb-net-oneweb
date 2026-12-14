@@ -13,11 +13,12 @@ import android.provider.Settings;
 import java.util.Calendar;
 
 /**
- * 오늘 모바일 데이터 사용량.
+ * 모바일 데이터 사용량 — 오늘 또는 이번 달.
  *
- * <p>1순위 `NetworkStatsManager`(오늘 0시~지금, 기기 전체). `PACKAGE_USAGE_STATS` 권한이 없으면
- * SecurityException 이 나므로 2순위 `TrafficStats`(부팅 후 누적)로 물러선다. 어느 쪽이든
- * 권한이 없어도 앱이 죽지 않는다 — 화면이 [사용량 접근 권한 열기] 로 안내한다.</p>
+ * <p>1순위 `NetworkStatsManager`(기준 구간 0시·1일 00:00 ~ 지금, 기기 전체).
+ * `PACKAGE_USAGE_STATS` 권한이 없으면 SecurityException 이 나므로 2순위 `TrafficStats`
+ * (부팅 후 누적)로 물러선다. 어느 쪽이든 권한이 없어도 앱이 죽지 않는다 — 화면이
+ * [사용량 접근 권한 열기] 로 안내하고, 권한이 없을 때는 자동 차단을 켜지 않는다.</p>
  */
 final class Usage {
 
@@ -42,9 +43,23 @@ final class Usage {
     }
 
     /** 오늘 0시부터 지금까지 모바일 rx+tx. 권한이 없으면 부팅 후 누적값(정확하지 않음). */
-    @SuppressWarnings("deprecation") // TYPE_MOBILE 로 거르는 오버로드는 API 30 에서 대체됐지만 그대로 동작한다.
     static long todayMobileBytes(Context ctx) {
-        long start = startOfToday();
+        return mobileBytes(ctx, Guard.PERIOD_DAILY);
+    }
+
+    /** 이번 달 1일 00:00 부터 지금까지 모바일 rx+tx. */
+    static long monthMobileBytes(Context ctx) {
+        return mobileBytes(ctx, Guard.PERIOD_MONTHLY);
+    }
+
+    /**
+     * 한도 기준에 맞는 사용량 — {@link Guard#PERIOD_MONTHLY} 면 이번 달,
+     * {@link Guard#PERIOD_DAILY} 면 오늘.
+     */
+    @SuppressWarnings("deprecation") // TYPE_MOBILE 로 거르는 오버로드는 API 30 에서 대체됐지만 그대로 동작한다.
+    static long mobileBytes(Context ctx, int period) {
+        boolean monthly = period != Guard.PERIOD_DAILY;
+        long start = monthly ? startOfMonth() : startOfToday();
         long now = System.currentTimeMillis();
         try {
             NetworkStatsManager mgr =
@@ -72,6 +87,16 @@ final class Usage {
 
     private static long startOfToday() {
         Calendar c = Calendar.getInstance();
+        c.set(Calendar.HOUR_OF_DAY, 0);
+        c.set(Calendar.MINUTE, 0);
+        c.set(Calendar.SECOND, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        return c.getTimeInMillis();
+    }
+
+    private static long startOfMonth() {
+        Calendar c = Calendar.getInstance();
+        c.set(Calendar.DAY_OF_MONTH, 1);
         c.set(Calendar.HOUR_OF_DAY, 0);
         c.set(Calendar.MINUTE, 0);
         c.set(Calendar.SECOND, 0);

@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::frame::{self, msg, Frame};
@@ -18,7 +18,7 @@ use crate::log::Log;
 use crate::stats::Stats;
 use crate::util::fmt_ip;
 
-/// 한 프레임에 담는 최대 바이트 — 32KB(프로토콜 2 상대).
+/// 한 프레임에 담는 최대 바이트 — 32KB(프로토콜 2 이상 상대).
 ///
 /// 예전에는 1400 이었다. 그러면 `Mutex` 잠금·`flush()` 가 1.4KB 마다 한 번씩 일어나
 /// 작은 파일 하나 받는 데도 잠금이 수천 번 일어났다.
@@ -28,10 +28,87 @@ const MAX_CHUNK: usize = 32 * 1024;
 const LEGACY_CHUNK: usize = 1400;
 
 fn chunk_for(stats: &Stats) -> usize {
-    if stats.peer_ver.load(Ordering::Relaxed) >= frame::PROTO_VER {
+    if stats.peer_ver.load(Ordering::Relaxed) >= frame::FRAME_VER_32K {
         MAX_CHUNK
     } else {
         LEGACY_CHUNK
+    }
+}
+
+/// TCP 흐름 제어를 쓸 상대인가(프로토콜 3 이상). 그 아래 상대는 예전처럼 묵묵히 밀어 넣는다.
+fn flow_control_for(stats: &Stats) -> bool {
+    stats.peer_ver.load(Ordering::Relaxed) >= frame::PROTO_VER
+}
+
+/// 세션마다 처음 주는 크레딧 — 256KB.
+///
+/// USB 한 번에 이만큼은 밀어 넣어도 받는 폰이 받아 둘 수 있는 양이다(초기 버스트가 느려지지 않게).
+pub const INITIAL_CREDIT: usize = 256 * 1024;
+
+/// 크레딧이 바닥났을 때 깨어나 중지·종료를 확인하는 간격.
+const CREDIT_WAIT_SLICE: Duration = Duration::from_millis(100);
+
+/// 한 TCP 세션의 송신 크레딧. 받는 폰이 소비한 만큼만 돌려주므로,
+/// 주는 폰은 그 이상 USB 로 밀어 넣지 않고 기다린다(백프레셔).
+struct Credit {
+    avail: usize,
+    closed: bool,
+}
+
+struct Flow {
+    credit: Mutex<Credit>,
+    cv: Condvar,
+}
+
+impl Flow {
+    fn new(initial: usize) -> Flow {
+        Flow {
+            credit: Mutex::new(Credit {
+                avail: initial,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 받는 폰이 소비했다고 알린 바이트만큼 크레딧을 돌려준다.
+    fn add(&self, n: usize) {
+        if let Ok(mut c) = self.credit.lock() {
+            // 돌려줄 수 있는 최대치는 처음 크레딧이다 — 소비 보고는 보낸 양을 넘지 않는다.
+            c.avail = (c.avail + n).min(INITIAL_CREDIT);
+            self.cv.notify_all();
+        }
+    }
+
+    /// 세션이 끝났다 — 기다리는 스레드를 즉시 깨운다.
+    fn close(&self) {
+        if let Ok(mut c) = self.credit.lock() {
+            c.closed = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// `want` 바이트만큼 보낼 수 있을 때까지 기다린다. 돌려주는 값은 실제로 보낼 수 있는 양
+    /// (크레딧이 모자라면 그만큼만). 중지·종료·세션 닫힘이면 `None`.
+    fn acquire(&self, want: usize, stop: &AtomicBool, stats: &Stats) -> Option<usize> {
+        let mut c = self.credit.lock().ok()?;
+        let mut waited = false;
+        loop {
+            if c.closed || stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if c.avail > 0 {
+                if waited {
+                    stats.flow_stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                let take = want.min(c.avail);
+                c.avail -= take;
+                return Some(take);
+            }
+            waited = true;
+            // 시한부로 기다린다 — 알림이 없어도 중지 플래그를 확인하려고 100ms 마다 깨어난다.
+            c = self.cv.wait_timeout(c, CREDIT_WAIT_SLICE).ok()?.0;
+        }
     }
 }
 
@@ -56,8 +133,13 @@ enum TcpCmd {
 }
 
 enum Sess {
-    Tcp { tx: mpsc::Sender<TcpCmd> },
-    Udp { tx: mpsc::Sender<Vec<u8>> },
+    Tcp {
+        tx: mpsc::Sender<TcpCmd>,
+        flow: Arc<Flow>,
+    },
+    Udp {
+        tx: mpsc::Sender<Vec<u8>>,
+    },
 }
 
 pub struct Server {
@@ -67,10 +149,18 @@ pub struct Server {
     sessions: Arc<Mutex<HashMap<u32, Sess>>>,
     cfg: ServerConfig,
     last_ping: Mutex<Instant>,
+    /// 엔진 중지 스레드 — 크레딧을 기다리는 중계 스레드가 즉시 깨어나도록.
+    stop: Arc<AtomicBool>,
 }
 
 impl Server {
-    pub fn new(link: Arc<LinkWriter>, stats: Arc<Stats>, log: Arc<dyn Log>, cfg: ServerConfig) -> Self {
+    pub fn new(
+        link: Arc<LinkWriter>,
+        stats: Arc<Stats>,
+        log: Arc<dyn Log>,
+        cfg: ServerConfig,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         Server {
             link,
             stats,
@@ -78,6 +168,7 @@ impl Server {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             cfg,
             last_ping: Mutex::new(Instant::now()),
+            stop,
         }
     }
 
@@ -106,6 +197,12 @@ impl Server {
                     let _ = tx.send(TcpCmd::Close);
                 });
                 self.remove_session(f.session);
+            }
+            msg::TCP_WINDOW => {
+                // 받는 폰이 소비한 바이트를 알려 왔다 — 크레딧을 돌려주고 중계 스레드를 깨운다.
+                if let Some(n) = frame::parse_window(&f.payload) {
+                    self.with_flow(f.session, |flow| flow.add(n as usize));
+                }
             }
             msg::UDP_OPEN => {
                 let Some((ip, port)) = frame::parse_open(&f.payload) else { return };
@@ -183,6 +280,17 @@ impl Server {
         self.sessions.lock().map(|s| s.len()).unwrap_or(0)
     }
 
+    /// 엔진이 멈출 때 — 크레딧을 기다리는 모든 중계 스레드를 즉시 깨운다.
+    pub fn shutdown(&self) {
+        if let Ok(map) = self.sessions.lock() {
+            for sess in map.values() {
+                if let Sess::Tcp { flow, .. } = sess {
+                    flow.close();
+                }
+            }
+        }
+    }
+
     // -- 내부 --------------------------------------------------------------
 
     /// HELLO/HELLO_ACK 의 첫 바이트(프로토콜 판)를 기록하고, 판이 처음 드러날 때 한 줄 남긴다.
@@ -222,15 +330,26 @@ impl Server {
 
     fn remove_session(&self, id: u32) {
         if let Ok(mut map) = self.sessions.lock() {
-            map.remove(&id);
+            if let Some(Sess::Tcp { flow, .. }) = map.remove(&id) {
+                // 기다리던 중계 스레드를 즉시 깨어나게 한다.
+                flow.close();
+            }
             self.stats.conns.store(map.len() as i32, Ordering::Relaxed);
         }
     }
 
     fn with_tcp(&self, id: u32, f: impl FnOnce(&mpsc::Sender<TcpCmd>)) {
         if let Ok(map) = self.sessions.lock() {
-            if let Some(Sess::Tcp { tx }) = map.get(&id) {
+            if let Some(Sess::Tcp { tx, .. }) = map.get(&id) {
                 f(tx);
+            }
+        }
+    }
+
+    fn with_flow(&self, id: u32, f: impl FnOnce(&Arc<Flow>)) {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(Sess::Tcp { flow, .. }) = map.get(&id) {
+                f(flow);
             }
         }
     }
@@ -249,8 +368,16 @@ impl Server {
         let log = self.log.clone();
         let stats = self.stats.clone();
         let timeout = self.cfg.connect_timeout;
+        let flow = Arc::new(Flow::new(INITIAL_CREDIT));
         let (tx, rx) = mpsc::channel::<TcpCmd>();
-        self.insert(id, Sess::Tcp { tx });
+        self.insert(
+            id,
+            Sess::Tcp {
+                tx,
+                flow: flow.clone(),
+            },
+        );
+        let stop = self.stop.clone();
 
         let target = SocketAddrV4::new(Ipv4Addr::from(dst), port);
         std::thread::spawn(move || {
@@ -266,6 +393,7 @@ impl Server {
                     log.line(&format!("{}:{} 연결 실패 — {}", fmt_ip(dst), port, e));
                     let _ = link.send(msg::TCP_OPEN_FAIL, id, &[code]);
                     stats.failed.fetch_add(1, Ordering::Relaxed);
+                    flow.close();
                     if let Ok(mut map) = sessions.lock() {
                         map.remove(&id);
                         stats.conns.store(map.len() as i32, Ordering::Relaxed);
@@ -283,6 +411,7 @@ impl Server {
                 Err(e) => {
                     log.line(&format!("소켓 복제 실패: {e}"));
                     let _ = link.send(msg::TCP_CLOSE, id, &[frame::CLOSE_ERROR]);
+                    flow.close();
                     if let Ok(mut map) = sessions.lock() {
                         map.remove(&id);
                     }
@@ -293,6 +422,8 @@ impl Server {
             let l2 = link.clone();
             let s2 = sessions.clone();
             let st2 = stats.clone();
+            let f2 = flow.clone();
+            let stop2 = stop.clone();
             let reader_thread = std::thread::spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut reader = reader;
@@ -300,13 +431,28 @@ impl Server {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            // 한 프레임이 상대가 받을 수 있는 크기를 넘지 않게 나눠 보낸다.
-                            // (줄이면 프레임·잠금·flush 횟수가 늘어 전체 속도가 떨어진다)
-                            let chunk = chunk_for(&st2);
-                            for part in buf[..n].chunks(chunk) {
-                                if l2.send(msg::TCP_DATA, id, part).is_err() {
+                            // 한 프레임이 상대가 받을 수 있는 크기를 넘지 않게 나눠 보내고,
+                            // 프로토콜 3 상대에게는 **받는 폰이 소비한 만큼만** 보낸다.
+                            // 크레딧이 0이면 여기서 기다린다 — 이 멈춤이 실제 TCP 윈도를 닫아
+                            // 유튜브 서버가 보내는 속도까지 같이 조절된다(버퍼 넘침 방지).
+                            let mut off = 0;
+                            while off < n {
+                                let want = (n - off).min(chunk_for(&st2));
+                                let allow = if flow_control_for(&st2) {
+                                    match f2.acquire(want, &stop2, &st2) {
+                                        Some(k) => k,
+                                        None => return,
+                                    }
+                                } else {
+                                    want
+                                };
+                                if allow == 0 {
                                     return;
                                 }
+                                if l2.send(msg::TCP_DATA, id, &buf[off..off + allow]).is_err() {
+                                    return;
+                                }
+                                off += allow;
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -314,6 +460,7 @@ impl Server {
                     }
                 }
                 let _ = l2.send(msg::TCP_CLOSE, id, &[frame::CLOSE_FIN]);
+                f2.close();
                 if let Ok(mut map) = s2.lock() {
                     map.remove(&id);
                     st2.conns.store(map.len() as i32, Ordering::Relaxed);
@@ -332,6 +479,7 @@ impl Server {
                 }
             }
             let _ = stream.shutdown(Shutdown::Both);
+            flow.close();
             let _ = reader_thread.join();
             if let Ok(mut map) = sessions.lock() {
                 map.remove(&id);
@@ -381,13 +529,29 @@ impl Server {
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             let mut last = Instant::now();
+            let mut oversize = 0u64;
+            let mut oversize_note = Instant::now();
             loop {
                 match socket.recv(&mut buf) {
                     Ok(n) => {
                         last = Instant::now();
-                        if n > crate::frame::MAX_PAYLOAD {
-                            // TUN MTU 를 넘는 데이터그램은 받는 폰에 넣을 수 없다.
-                            log.line(&format!("UDP {}:{} — {}바이트 데이터그램이 너무 커서 버립니다", fmt_ip(dst), port, n));
+                        if n > crate::UDP_MAX_PAYLOAD {
+                            // TUN MTU(1500) 를 넘는 데이터그램은 받는 폰에서 커널이 버린다
+                            // (IP 조각화를 하지 않는다). USB 를 그만큼 낭비하지 않고 여기서 버린다.
+                            // 로그는 1초에 한 줄만 — 영상이 흐를 때 수천 줄이 쌓이지 않게.
+                            oversize += 1;
+                            if oversize_note.elapsed() >= Duration::from_secs(1) {
+                                log.line(&format!(
+                                    "UDP {}:{} — MTU 초과 데이터그램 {}개를 버렸습니다(최대 {}B, 마지막 {}B)",
+                                    fmt_ip(dst),
+                                    port,
+                                    oversize,
+                                    crate::UDP_MAX_PAYLOAD,
+                                    n
+                                ));
+                                oversize = 0;
+                                oversize_note = Instant::now();
+                            }
                             continue;
                         }
                         if link.send(msg::UDP_DGRAM, id, &buf[..n]).is_err() {
@@ -420,6 +584,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn chunk_size_follows_peer_protocol_version() {
@@ -428,7 +593,10 @@ mod tests {
         assert_eq!(chunk_for(&stats), LEGACY_CHUNK);
         stats.peer_ver.store(1, Ordering::Relaxed);
         assert_eq!(chunk_for(&stats), LEGACY_CHUNK);
-        // 프로토콜 2 상대에게는 32KB 프레임.
+        // 32KB 프레임은 판 2부터.
+        stats.peer_ver.store(frame::FRAME_VER_32K, Ordering::Relaxed);
+        assert_eq!(chunk_for(&stats), MAX_CHUNK);
+        // 흐름 제어(판 3) 상대도 같은 프레임 크기를 쓴다.
         stats.peer_ver.store(frame::PROTO_VER, Ordering::Relaxed);
         assert_eq!(chunk_for(&stats), MAX_CHUNK);
         assert_eq!(MAX_CHUNK, 32 * 1024);
@@ -436,4 +604,90 @@ mod tests {
         assert!(MAX_CHUNK <= frame::MAX_PAYLOAD);
         assert!(frame::MAX_PAYLOAD <= u16::MAX as usize);
     }
+
+    #[test]
+    fn flow_control_only_for_v3_peers() {
+        let stats = Stats::new();
+        // 판을 모르는 상대·v2 이하 구버전은 예전처럼 그냥 보낸다.
+        assert!(!flow_control_for(&stats));
+        stats.peer_ver.store(2, Ordering::Relaxed);
+        assert!(!flow_control_for(&stats));
+        stats.peer_ver.store(3, Ordering::Relaxed);
+        assert!(flow_control_for(&stats));
+    }
+
+    #[test]
+    fn credit_blocks_when_exhausted_then_resumes_on_window() {
+        let stats = Arc::new(Stats::new());
+        let stop = AtomicBool::new(false);
+        let flow = Flow::new(INITIAL_CREDIT);
+        assert_eq!(INITIAL_CREDIT, 256 * 1024);
+
+        // 처음 크레딧만큼은 바로 나간다.
+        assert_eq!(flow.acquire(200 * 1024, &stop, &stats), Some(200 * 1024));
+        assert_eq!(flow.acquire(100 * 1024, &stop, &stats), Some(56 * 1024));
+        assert_eq!(stats.flow_stalls.load(Ordering::Relaxed), 0);
+
+        // 바닥났으면 기다린다 — 다른 스레드가 창을 돌려줘야 깨어난다.
+        let f = Arc::new(flow);
+        let f2 = f.clone();
+        let st2 = stats.clone();
+        let waiter = std::thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let started = Instant::now();
+            let got = f2.acquire(64 * 1024, &stop, &st2);
+            (got, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        f.add(40 * 1024);
+        let (got, waited) = waiter.join().expect("waiter");
+        assert_eq!(got, Some(40 * 1024), "돌려준 만큼만 보낸다");
+        assert!(waited >= Duration::from_millis(40), "창이 오기 전에는 멈춰 있어야 한다");
+        assert_eq!(stats.flow_stalls.load(Ordering::Relaxed), 1, "멈춘 횟수가 세어져야 한다");
+    }
+
+    #[test]
+    fn credit_drops_waiter_on_close_or_stop() {
+        let stats = Arc::new(Stats::new());
+        // 1) 세션 닫힘 → None
+        let flow = Arc::new(Flow::new(1024));
+        assert_eq!(flow.acquire(1024, &AtomicBool::new(false), &stats), Some(1024));
+        let f2 = flow.clone();
+        let st2 = stats.clone();
+        let waiter = std::thread::spawn(move || f2.acquire(1024, &AtomicBool::new(false), &st2));
+        std::thread::sleep(Duration::from_millis(30));
+        flow.close();
+        assert_eq!(waiter.join().expect("join"), None, "닫히면 바로 깨어나야 한다");
+
+        // 2) 엔진 중지 → None (알림 없이도 100ms 안에 깨어난다)
+        let flow = Flow::new(10);
+        assert_eq!(flow.acquire(10, &AtomicBool::new(false), &stats), Some(10));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let st3 = stats.clone();
+        let f3 = Arc::new(flow);
+        let f4 = f3.clone();
+        let waiter = std::thread::spawn(move || f4.acquire(10, &stop2, &st3));
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(waiter.join().expect("join"), None);
+        assert!(started.elapsed() < Duration::from_millis(400), "중지도 곧바로 반영");
+    }
+
+    #[test]
+    fn credit_never_exceeds_initial() {
+        let flow = Flow::new(INITIAL_CREDIT);
+        // 보고가 겹쳐 와도 크레딧은 처음 값 이상으로는 늘지 않는다(버퍼 상한 보장).
+        flow.add(10 * INITIAL_CREDIT);
+        let stats = Stats::new();
+        assert_eq!(flow.acquire(usize::MAX, &AtomicBool::new(false), &stats), Some(INITIAL_CREDIT));
+    }
+
+    #[test]
+    fn udp_payload_limit_is_tun_mtu_minus_headers() {
+        // MTU 1500 − IPv4 20 − UDP 8 = 1472바이트까지만 중계한다.
+        assert_eq!(crate::UDP_MAX_PAYLOAD, 1472);
+    }
 }
+

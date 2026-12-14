@@ -32,6 +32,15 @@ pub mod util;
 /// 인터넷을 받는 폰의 VPN TUN MTU. USB 프레임 한 개가 이 크기를 넘지 않는다.
 pub const MTU: usize = 1500;
 
+/// 코어 버전(숫자만) — 자바 화면·JNI `Native.version()` 이 읽는다. 예: `2_00_02` = 2.0.2.
+pub const VERSION: u32 = 2_00_02;
+
+/// TUN MTU 안에 들어가는 UDP 페이로드 상한 — MTU(1500) − IPv4(20) − UDP(8) = 1472바이트.
+///
+/// 이보다 큰 데이터그램은 받는 폰의 TUN 에 넣는 순간 커널이 버리므로(IP 조각화 없음)
+/// 주는 폰이 아예 중계하지 않고 센다.
+pub const UDP_MAX_PAYLOAD: usize = MTU - 20 - 8;
+
 /// VPN 안쪽 주소. `VpnService.Builder` 와 반드시 같아야 한다.
 pub const TUN_IP: [u8; 4] = [10, 66, 0, 2];
 pub const TUN_PREFIX: u8 = 24;

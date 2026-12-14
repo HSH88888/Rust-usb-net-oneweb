@@ -54,6 +54,16 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const UDP_IDLE: Duration = Duration::from_secs(180);
 const CLOSE_LINGER: Duration = Duration::from_secs(5);
 
+/// QUIC(HTTP/3) 포트 — 이 포트로 가는 UDP 는 중계하지 않는다.
+///
+/// 유튜브·크롬은 영상을 QUIC(UDP 443)으로 받으려 한다. 이 터널의 UDP 중계는 재전송도
+/// 순서 보장도 없어 조금만 손실이 나도 화면이 멈춘다. UDP 443 을 막고 ICMP Port Unreachable
+/// 을 돌려주면 앱이 곧바로 TCP(HTTPS 443)로 폴백해 끊김 없이 재생된다.
+const QUIC_PORT: u16 = 443;
+
+/// 앱이 ACK 한 바이트를 이만큼 모으면 서버에 크레딧을 돌려준다(프로토콜 3~).
+const WINDOW_REPORT: usize = 32 * 1024;
+
 pub struct TcpFlow {
     session: u32,
     local: [u8; 4],
@@ -62,6 +72,10 @@ pub struct TcpFlow {
     remote_port: u16,
     rcv_nxt: u32,
     snd_nxt: u32,
+    /// 앱이 마지막으로 확인(ACK)한 순번 — 앱 소켓까지 간 바이트의 경계.
+    snd_una: u32,
+    /// 앱이 ACK 했지만 아직 서버에 크레딧으로 알리지 않은 바이트.
+    acked: usize,
     open_ok: bool,
     open_at: Instant,
     pending: VecDeque<Vec<u8>>,
@@ -201,6 +215,8 @@ impl Client {
         {
             let Ok(mut st) = self.inner.lock() else { return };
             handle_tun(&mut st, &self.cfg, self.log.as_ref(), &self.stats, pkt, &mut out_p, &mut out_f);
+            // 앱이 ACK 한 바이트가 모였으면 서버에 크레딧을 돌려준다(흐름 제어).
+            report_windows(&mut st, &self.stats, WINDOW_REPORT, &mut out_f);
             // 상태를 바꾼 잠금 안에서 쌓는다 — 두 스레드(USB 쪽 / TUN 쪽)가 만든 순서가
             // 내보내는 순서와 어긋나면 앱이 받는 TCP 데이터가 뒤섞인다.
             st.queue(out_p, out_f);
@@ -278,6 +294,9 @@ impl Client {
                 st.last_ping = now;
                 out_f.push(Frame::new(msg::PING, 0, &frame::ping_payload(crate::util::now_ms())));
             }
+            // 32KB 를 못 채운 자투리 크레딧도 1초마다 내보낸다 — 주는 폰이 마지막 몇 KB 때문에
+            // 멈추는 일이 없도록(큰 덩어리는 ACK 경로에서 바로 내보낸다).
+            report_windows(&mut st, &self.stats, 1, &mut out_f);
             st.queue(out_p, out_f);
         }
         self.drain();
@@ -403,7 +422,7 @@ fn handle_tun(
     stats.tun_rx_pkts.fetch_add(1, Ordering::Relaxed);
     match ip.hdr.proto {
         PROTO_TCP => handle_tcp(st, cfg, log, stats, ip.hdr.dst, ip.payload, out_p, out_f),
-        PROTO_UDP => handle_udp(st, cfg, log, stats, ip.hdr.dst, ip.payload, out_f),
+        PROTO_UDP => handle_udp(st, cfg, log, stats, ip.hdr.dst, ip.payload, pkt, out_p, out_f),
         PROTO_ICMP => {
             if icmpv4::is_echo_request(ip.payload) {
                 // ping 은 어느 주소로 보내든 그 주소에서 온 것처럼 응답한다.
@@ -470,6 +489,8 @@ fn handle_tcp(
             remote_port,
             rcv_nxt: seg.seq.wrapping_add(1),
             snd_nxt: isn.wrapping_add(1),
+            snd_una: isn.wrapping_add(1),
+            acked: 0,
             open_ok: false,
             open_at: Instant::now(),
             pending: VecDeque::new(),
@@ -513,6 +534,17 @@ fn handle_tcp(
         return;
     }
     flow.last = Instant::now();
+
+    // 앱이 보낸 ACK — "이 순번까지 앱 소켓 버퍼에 들어갔다"는 뜻이므로 소비한 양으로 센다.
+    // (받는 폰이 이만큼 크레딧을 돌려주면 주는 폰이 다시 보낸다 — 흐름 제어의 기준점)
+    if seg.flags & tcpseg::ACK != 0 {
+        let acked = seg.ack.wrapping_sub(flow.snd_una);
+        let outstanding = flow.snd_nxt.wrapping_sub(flow.snd_una);
+        if acked > 0 && acked <= outstanding {
+            flow.snd_una = seg.ack;
+            flow.acked = flow.acked.saturating_add(acked as usize);
+        }
+    }
 
     if seg.flags & tcpseg::RST != 0 {
         st.tcp_session.remove(&flow.session);
@@ -566,11 +598,28 @@ fn handle_udp(
     stats: &Stats,
     src: [u8; 4],
     payload: &[u8],
+    original: &[u8],
+    out_p: &mut Vec<Vec<u8>>,
     out_f: &mut Vec<Frame>,
 ) {
     let Some(dg) = udpseg::parse(payload) else { return };
     if !udpseg::verify(src, cfg.tun_ip, payload) {
         log.line("UDP 체크섬 오류 데이터그램 — 버림");
+        return;
+    }
+    if dg.dst_port == QUIC_PORT {
+        // QUIC(HTTP/3) 는 이 터널로 감당이 안 된다 — 중계하지 않고 포트 도달 불가로 되돌린다.
+        let n = stats.udp_blocked.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n % 500 == 0 {
+            log.line(&format!(
+                "QUIC(UDP 443) 차단 — TCP 로 폴백 유도 (누적 {n}개)"
+            ));
+        }
+        let msg = icmpv4::port_unreachable(original);
+        let mut pkt = Vec::with_capacity(20 + msg.len());
+        st.ip_id = st.ip_id.wrapping_add(1);
+        ipv4::build(src, cfg.tun_ip, PROTO_ICMP, 64, st.ip_id, &msg, &mut pkt);
+        out_p.push(pkt);
         return;
     }
     let key = (dg.src_port, src, dg.dst_port);
@@ -599,6 +648,29 @@ fn handle_udp(
         flow.last = Instant::now();
     }
     out_f.push(Frame::new(msg::UDP_DGRAM, session, dg.payload));
+}
+
+// --- 흐름 제어 -----------------------------------------------------------
+
+/// 앱이 ACK 한 바이트가 `min_bytes` 이상 모인 흐름마다 `TCP_WINDOW` 로 크레딧을 돌려준다.
+///
+/// 프로토콜 3 미만(구버전 주는 폰)에게는 보내지 않는다 — 그쪽은 이 프레임을 모른다.
+fn report_windows(st: &mut State, stats: &Stats, min_bytes: usize, out_f: &mut Vec<Frame>) {
+    if stats.peer_ver.load(Ordering::Relaxed) < frame::PROTO_VER {
+        return;
+    }
+    for flow in st.tcp.values_mut() {
+        if flow.acked == 0 || flow.acked < min_bytes {
+            continue;
+        }
+        let n = flow.acked.min(u32::MAX as usize) as u32;
+        flow.acked = 0;
+        out_f.push(Frame::new(
+            msg::TCP_WINDOW,
+            flow.session,
+            &frame::window_payload(n),
+        ));
+    }
 }
 
 // --- USB → TUN ------------------------------------------------------------
@@ -680,6 +752,20 @@ fn handle_frame(
         }
         msg::UDP_DGRAM => {
             let Some(flow) = st.udp.get(&f.session) else { return };
+            if f.payload.len() > crate::UDP_MAX_PAYLOAD {
+                // TUN MTU 를 넘는 데이터그램은 커널이 버린다 — 넣지 않고 세기만 한다
+                // (주는 폰이 v2.0.0 이하라 아직 걸러 주지 않을 때의 안전장치).
+                let n = stats.udp_oversized.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 500 == 0 {
+                    log.line(&format!(
+                        "UDP {}:{} — MTU 초과 {}바이트 데이터그램을 버렸습니다 (누적 {n}개)",
+                        fmt_ip(flow.remote),
+                        flow.remote_port,
+                        f.payload.len()
+                    ));
+                }
+                return;
+            }
             let view = FlowView {
                 local: flow.local,
                 local_port: flow.local_port,

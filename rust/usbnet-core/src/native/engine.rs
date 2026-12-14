@@ -70,6 +70,7 @@ impl Engine {
                 stats.clone(),
                 log.clone(),
                 ServerConfig::default(),
+                stop.clone(),
             ));
             srv.hello();
             server = Some(srv.clone());
@@ -215,7 +216,11 @@ impl Engine {
     /// 막혀 있어도 자바가 반대쪽 끝을 닫으면 EPIPE 로 풀린다. JNI 중지 경로가
     /// 화면을 붙잡지 않게 하려는 선택이다.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // 크레딧을 기다리는 중계 스레드를 즉시 깨운다.
+        if let Some(s) = &self.server {
+            s.shutdown();
+        }
         if let Ok(mut handles) = self.threads.lock() {
             handles.clear();
         }

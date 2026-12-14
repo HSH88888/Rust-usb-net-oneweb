@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -84,7 +85,10 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     public static volatile int systemAllowCount = 0;
     public static volatile String networkLabel = "연결 없음";
     public static volatile long capBytes = 0;
-    public static volatile long todayBytes = 0;
+    /** 한도 기준에 맞춘 사용량 — 월간이면 이번 달, 일간이면 오늘(바이트). */
+    public static volatile long capUsedBytes = 0;
+    /** 한도 기준(Guard.PERIOD_*) — 화면 표기에도 쓴다. */
+    public static volatile int capPeriod = Guard.PERIOD_MONTHLY;
     public static volatile int capLevel = Guard.LEVEL_UNSET;
     public static volatile boolean usagePermission = false;
     /** 케이블이 다시 붙으면 인터넷 받기를 자동으로 다시 시작할지. */
@@ -103,6 +107,10 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     private Handler main;
     private ConnectivityManager.NetworkCallback netCallback;
+    /** 마지막으로 로그에 남긴 차단 상태 — 같은 상태를 20초마다 다시 찍지 않으려고. */
+    private String lastLoggedStatus = null;
+    /** 한도 초과를 이미 로그에 남겼는가 — 넘는 순간 한 번만. */
+    private boolean capOverLogged = false;
     private boolean capTicking;
 
     /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로. */
@@ -338,25 +346,34 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         networkLabel = Networks.label(kind);
         usagePermission = Usage.hasAccess(this);
         capBytes = store.capBytes();
+        capPeriod = store.capPeriod();
         boolean capOver = false;
         if (capBytes > 0) {
-            todayBytes = Usage.todayMobileBytes(this);
+            capUsedBytes = Usage.mobileBytes(this, capPeriod);
             if (usagePermission) {
-                capLevel = level(todayBytes, capBytes);
+                capLevel = level(capUsedBytes, capBytes);
                 capOver = capLevel == Guard.LEVEL_EXCEEDED;
             } else {
-                // 권한이 없으면 "오늘"이 아니라 부팅 후 누적값이라 한도 판정에 쓸 수 없다.
+                // 권한이 없으면 기준 구간이 아니라 부팅 후 누적값이라 한도 판정에 쓸 수 없다.
                 // 엉뚱하게 막아 버리지 않도록 자동 차단은 켜지 않고 숫자만 보여 준다.
                 capLevel = Guard.LEVEL_UNSET;
             }
         } else {
-            todayBytes = 0;
+            capUsedBytes = 0;
             capLevel = Guard.LEVEL_UNSET;
         }
         if (capBytes > 0 && usagePermission && capOver) {
             // 한도 초과로 막는 순간을 로그에 남긴다(나중에 왜 막혔는지 알 수 있게).
-            AppLog.add("오늘 사용량 " + Guard.bytes(todayBytes) + " — 일일 한도 "
-                    + Guard.bytes(capBytes) + " 초과, 자동 차단");
+            // 20초짜리 한도 확인(reapply)마다 계속 넣으면 로그가 도배되므로 넘는 순간 한 번만.
+            if (!capOverLogged) {
+                capOverLogged = true;
+                AppLog.add((capPeriod == Guard.PERIOD_DAILY ? "오늘" : "이번 달") + " 사용량 "
+                        + Guard.bytes(capUsedBytes) + " — " + Guard.limitLabel(capPeriod) + " "
+                        + Guard.bytes(capBytes) + " 초과, 자동 차단");
+            }
+        } else {
+            // 한도 아래로 돌아왔거나(기준 변경·한도 해제) 다시 넘을 수 있게 초기화.
+            capOverLogged = false;
         }
 
         boolean enabled = store.enabled();
@@ -368,19 +385,25 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         guardReason = reason;
         allowCount = user.size();
         systemAllowCount = system.size();
-        guardStatus = Guard.reasonLabel(reason, user.size());
+        guardStatus = Guard.reasonLabel(reason, user.size(), capPeriod);
 
         if (tunnel == Guard.TUNNEL_USB) {
             // USB 터널이 VPN 을 쓰는 중 — 차단 VPN 이 끼어들면 인터넷이 끊긴다.
             guardActive = false;
             startCapTicker(enabled && capBytes > 0);
             updateNotification();
-            AppLog.add("차단 상태(" + why + "): " + guardStatus);
+            logStatus(why);
             return;
         }
 
         if (tunnel == Guard.TUNNEL_BLACKHOLE) {
-            boolean ok = startBlockVpn(effective, user.size(), system.size());
+            // 한도 초과일 때는 사용자가 고른 허용 앱도 VPN 안(블랙홀)으로 빨아들인다.
+            // 허용 앱을 예외로 빼 두면 "한도 초과"라고 하면서 그 앱만 계속 인터넷이 되어
+            // 한도 차단이 실제로는 작동하지 않는다. OS 오작동을 막는 시스템 서비스만 예외로 남긴다.
+            List<String> vpnExcept = capOver
+                    ? Guard.effective(Collections.<String>emptyList(), system)
+                    : effective;
+            boolean ok = startBlockVpn(vpnExcept, user.size(), system.size(), capOver);
             guardActive = ok;
             if (!ok) {
                 guardStatus = "차단 VPN 을 열지 못했습니다";
@@ -393,10 +416,25 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
         startCapTicker(enabled && capBytes > 0);
         updateNotification();
+        logStatus(why);
+    }
+
+    /**
+     * 차단 상태가 **바뀔 때만** 로그를 남긴다.
+     *
+     * <p>`reapply` 는 20초 한도 확인·회선 변화마다 불리는데, 매번 같은 줄을 넣으면
+     * 300줄 로그창이 같은 문장으로 가득 차 정작 문제가 보이지 않는다.</p>
+     */
+    private void logStatus(String why) {
+        if (guardStatus != null && guardStatus.equals(lastLoggedStatus)) {
+            return;
+        }
+        lastLoggedStatus = guardStatus;
         AppLog.add("차단 상태(" + why + "): " + guardStatus);
     }
 
-    private boolean startBlockVpn(List<String> effective, int userCount, int systemCount) {
+    private boolean startBlockVpn(List<String> effective, int userCount, int systemCount,
+                                  boolean capBlocked) {
         String key = Guard.key(effective);
         if (vpnKind == VPN_BLOCK && key.equals(establishedFor)) {
             applyUnderlyingNetworks();
@@ -469,8 +507,15 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
         applyUnderlyingNetworks();
         guardActive = true;
-        AppLog.add("데이터 차단 VPN 열림 — 허용 앱 " + userCount + "개, 시스템 " + systemCount
-                + "개 제외 (실제로 뺀 것 " + ok + "개" + (failed > 0 ? ", 실패 " + failed + "개" : "") + ")");
+        if (capBlocked) {
+            AppLog.add("데이터 차단 VPN 열림 — 한도 초과로 전체 차단(허용 앱 예외 없음), 시스템 "
+                    + systemCount + "개 제외 (실제로 뺀 것 " + ok + "개"
+                    + (failed > 0 ? ", 실패 " + failed + "개" : "") + ")");
+        } else {
+            AppLog.add("데이터 차단 VPN 열림 — 허용 앱 " + userCount + "개, 시스템 " + systemCount
+                    + "개 제외 (실제로 뺀 것 " + ok + "개"
+                    + (failed > 0 ? ", 실패 " + failed + "개" : "") + ")");
+        }
         return true;
     }
 

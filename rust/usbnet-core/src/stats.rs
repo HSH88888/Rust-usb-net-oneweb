@@ -29,6 +29,12 @@ pub struct Stats {
     pub udp_open: AtomicU64,
     /// 열지 못한 연결
     pub failed: AtomicU64,
+    /// TCP 흐름 제어로 송신을 잠시 멈춘 횟수(크레딧 소진 → 재개)
+    pub flow_stalls: AtomicU64,
+    /// QUIC(UDP 443) 으로 와서 막은 데이터그램 수
+    pub udp_blocked: AtomicU64,
+    /// MTU 를 넘어 버린 UDP 데이터그램 수
+    pub udp_oversized: AtomicU64,
 }
 
 impl Stats {
@@ -60,6 +66,9 @@ impl Stats {
             tcp_open: self.tcp_open.load(Ordering::Relaxed),
             udp_open: self.udp_open.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
+            flow_stalls: self.flow_stalls.load(Ordering::Relaxed),
+            udp_blocked: self.udp_blocked.load(Ordering::Relaxed),
+            udp_oversized: self.udp_oversized.load(Ordering::Relaxed),
         }
     }
 }
@@ -78,6 +87,9 @@ pub struct Snapshot {
     pub tcp_open: u64,
     pub udp_open: u64,
     pub failed: u64,
+    pub flow_stalls: u64,
+    pub udp_blocked: u64,
+    pub udp_oversized: u64,
 }
 
 #[cfg(test)]
@@ -96,5 +108,8 @@ mod tests {
         assert_eq!(snap.link_tx, 7);
         assert_eq!(snap.conns, 3);
         assert_eq!(snap.peer_role, 255);
+        assert_eq!(snap.flow_stalls, 0);
+        assert_eq!(snap.udp_blocked, 0);
+        assert_eq!(snap.udp_oversized, 0);
     }
 }

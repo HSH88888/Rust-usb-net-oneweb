@@ -21,6 +21,7 @@ final class GuardStore {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_ALLOWLIST = "allowlist_csv";
     private static final String KEY_CAP_BYTES = "cap_bytes";
+    private static final String KEY_CAP_MONTHLY = "cap_monthly";
 
     private final SharedPreferences prefs;
 
@@ -107,5 +108,21 @@ final class GuardStore {
 
     void setCapBytes(long bytes) {
         prefs.edit().putLong(KEY_CAP_BYTES, Math.max(0L, bytes)).apply();
+    }
+
+    /**
+     * 한도 기준 — {@link Guard#PERIOD_MONTHLY}(기본) 또는 {@link Guard#PERIOD_DAILY}.
+     *
+     * <p>저장된 값이 없으면 **한 달 기준**이다. 이동통신 요금제는 보통 한 달 단위라
+     * 그쪽이 기본값이 자연스럽고, 사용자가 [하루 기준]을 고를 때만 그 값이 저장된다.</p>
+     */
+    int capPeriod() {
+        return prefs.getBoolean(KEY_CAP_MONTHLY, true)
+                ? Guard.PERIOD_MONTHLY
+                : Guard.PERIOD_DAILY;
+    }
+
+    void setCapPeriod(int period) {
+        prefs.edit().putBoolean(KEY_CAP_MONTHLY, period != Guard.PERIOD_DAILY).apply();
     }
 }

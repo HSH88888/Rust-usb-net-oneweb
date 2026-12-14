@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use usbnet::client::{Client, ClientConfig, TunSink};
 use usbnet::frame::{msg, Frame, FrameReader};
@@ -79,6 +79,7 @@ impl Harness {
             stats_c.clone(),
             log.clone(),
         ));
+        let stop = Arc::new(AtomicBool::new(false));
         let server = Arc::new(Server::new(
             server_writer,
             stats_s.clone(),
@@ -87,8 +88,8 @@ impl Harness {
                 connect_timeout: Duration::from_secs(3),
                 udp_idle: Duration::from_secs(5),
             },
+            stop.clone(),
         ));
-        let stop = Arc::new(AtomicBool::new(false));
 
         // 링크 수신 스레드
         {
@@ -551,4 +552,228 @@ fn frames_survive_byte_stream() {
     }
     drop(w);
     assert!(r.read_frame().expect("eof").is_none());
+}
+
+// --- v2.0.2: QUIC 차단 · MTU 초과 UDP · TCP 흐름 제어 -----------------------
+
+/// 앱 쪽에서 TUN 으로 내려온 TCP 세그먼트를 `wait` 안에서 하나 읽는다. 없으면 None.
+fn try_tcp(h: &Harness, local_port: u16, remote_port: u16, wait: Duration) -> Option<Seg> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let pkt = h.tun_out.recv_timeout(left).ok()?;
+        let Some(ip) = ipv4::parse(&pkt) else { continue };
+        if ip.hdr.proto != PROTO_TCP {
+            continue;
+        }
+        let Some(seg) = tcpseg::parse(ip.payload) else { continue };
+        if seg.dst_port == local_port && seg.src_port == remote_port {
+            return Some(Seg {
+                seq: seg.seq,
+                ack: seg.ack,
+                flags: seg.flags,
+                payload: seg.payload.to_vec(),
+            });
+        }
+    }
+}
+
+/// QUIC(UDP 443) 은 USB 로 중계하지 않고 ICMP Port Unreachable 로 돌려보낸다 —
+/// 앱이 곧바로 TCP 로 폴백하도록.
+#[test]
+fn quic_udp_443_is_blocked_with_port_unreachable() {
+    let h = Harness::new();
+    let local_port = 5555u16;
+    let dst = [142u8, 250, 221, 1];
+    let mut dg = Vec::new();
+    udpseg::build(TUN_IP, dst, local_port, 443, b"quic-initial-packet", &mut dg);
+    let mut pkt = Vec::new();
+    ipv4::build(TUN_IP, dst, PROTO_UDP, 64, 11, &dg, &mut pkt);
+    h.send_packet(pkt);
+
+    let reply = h.wait_icmp();
+    assert_eq!(reply[0], 3, "ICMP Destination Unreachable 이어야 한다");
+    assert_eq!(reply[1], 3, "Code 3 = Port Unreachable 이어야 한다");
+    assert_eq!(ipv4::checksum(&reply), 0, "체크섬이 유효해야 한다");
+    assert!(reply.len() >= 8 + 28, "원래 IP 헤더 + 8바이트를 실어야 한다");
+
+    // 중계 세션이 아예 만들어지지 않아야 한다(주는 폰이 QUIC 을 보내지 않음).
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(h.server.session_count(), 0, "UDP 흐름이 열리면 안 된다");
+    assert_eq!(h.client_stats.snapshot().udp_blocked, 1);
+}
+
+/// 다른 포트(예: DNS 53)의 UDP 는 그대로 중계된다 — 443 만 막는다.
+#[test]
+fn udp_443_block_does_not_touch_other_ports() {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+    let port = sock.local_addr().expect("addr").port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { return };
+            let _ = sock.send_to(&buf[..n], from);
+        }
+    });
+    let h = Harness::new();
+    let local_port = 5355u16;
+    let mut dg = Vec::new();
+    udpseg::build(TUN_IP, [127, 0, 0, 1], local_port, port, b"still-relayed", &mut dg);
+    let mut pkt = Vec::new();
+    ipv4::build(TUN_IP, [127, 0, 0, 1], PROTO_UDP, 64, 12, &dg, &mut pkt);
+    h.send_packet(pkt);
+
+    assert_eq!(h.wait_udp(local_port), b"still-relayed");
+    assert_eq!(h.client_stats.snapshot().udp_blocked, 0);
+}
+
+/// TUN MTU(1500) 를 넘는 UDP 데이터그램은 주는 폰에서 버려져 앱으로 오지 않는다.
+#[test]
+fn oversized_udp_datagram_is_not_delivered() {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+    let port = sock.local_addr().expect("addr").port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((_n, from)) = sock.recv_from(&mut buf) else { return };
+            // 1472바이트(MTU 1500 − IP 20 − UDP 8)를 넘는 응답.
+            let _ = sock.send_to(&vec![7u8; 2000], from);
+        }
+    });
+    let h = Harness::new();
+    let local_port = 5356u16;
+    let mut dg = Vec::new();
+    udpseg::build(TUN_IP, [127, 0, 0, 1], local_port, port, b"ask", &mut dg);
+    let mut pkt = Vec::new();
+    ipv4::build(TUN_IP, [127, 0, 0, 1], PROTO_UDP, 64, 13, &dg, &mut pkt);
+    h.send_packet(pkt);
+
+    // 2초 동안 이 흐름으로 앱에 내려온 UDP 패킷이 없어야 한다.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(pkt) = h.tun_out.recv_timeout(left.min(Duration::from_millis(200))) else {
+            continue;
+        };
+        let Some(ip) = ipv4::parse(&pkt) else { continue };
+        if ip.hdr.proto != PROTO_UDP {
+            continue;
+        }
+        let Some(dg) = udpseg::parse(ip.payload) else { continue };
+        if dg.dst_port == local_port {
+            panic!("MTU 초과 데이터그램이 앱으로 내려왔습니다 ({}바이트)", dg.payload.len());
+        }
+    }
+}
+
+fn tcp_sink_server(bytes: usize) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            thread::spawn(move || {
+                let chunk = vec![0x5Au8; 16 * 1024];
+                let mut left = bytes;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+                thread::sleep(Duration::from_secs(5));
+            });
+        }
+    });
+    (port, handle)
+}
+
+/// 앱이 ACK 을 보내지 않으면 받는 폰은 256KB(초기 크레딧)까지만 받고,
+/// ACK(=크레딧)을 주면 다시 이어 받는다 — 서버가 버퍼를 넘치게 밀어 넣지 않는다.
+#[test]
+fn tcp_flow_control_stalls_without_app_ack_and_resumes() {
+    const TOTAL: usize = 1_000_000;
+    const INITIAL: usize = 256 * 1024;
+    let (port, _srv) = tcp_sink_server(TOTAL);
+    let h = Harness::new();
+    let mut app = AppTcp::new(41_100, [127, 0, 0, 1], port);
+    app.seq = 300_000;
+
+    h.send_packet(app.packet(tcpseg::SYN, &[]));
+    let synack = h.wait_tcp(app.local_port, app.remote_port);
+    app.ack = synack.seq.wrapping_add(1);
+    app.seq = app.seq.wrapping_add(1);
+    h.send_packet(app.packet(tcpseg::ACK, &[]));
+
+    // 1) 앱이 ACK 을 보내지 않는 동안 — 초기 크레딧까지만 와야 한다.
+    let mut got = 0usize;
+    let mut last_end = app.ack;
+    let quiet = Instant::now() + Duration::from_millis(1_200);
+    while Instant::now() < quiet {
+        let left = quiet.saturating_duration_since(Instant::now());
+        match try_tcp(&h, app.local_port, app.remote_port, left.min(Duration::from_millis(150))) {
+            Some(seg) if !seg.payload.is_empty() => {
+                got += seg.payload.len();
+                last_end = seg.seq.wrapping_add(seg.payload.len() as u32);
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(
+        got >= 128 * 1024,
+        "초기 크레딧만큼은 와야 한다 (got {got}, log: {})",
+        h.log.joined()
+    );
+    assert!(
+        got <= INITIAL + 32 * 1024,
+        "ACK 없이는 256KB 를 넘어 오면 안 된다 (got {got})"
+    );
+
+    // 2) 받은 만큼 ACK — 크레딧이 돌아가 서버가 다시 보낸다.
+    let mut acked = app.ack;
+    let mut guard = 0;
+    while got < TOTAL && guard < 20_000 {
+        guard += 1;
+        let unacked = last_end.wrapping_sub(acked) as usize;
+        if unacked >= 48 * 1024 {
+            app.ack = last_end;
+            acked = last_end;
+            h.send_packet(app.packet(tcpseg::ACK, &[]));
+        }
+        match try_tcp(&h, app.local_port, app.remote_port, Duration::from_millis(500)) {
+            Some(seg) if !seg.payload.is_empty() => {
+                got += seg.payload.len();
+                last_end = seg.seq.wrapping_add(seg.payload.len() as u32);
+            }
+            Some(_) => {}
+            None => {
+                if got >= TOTAL {
+                    break;
+                }
+                // 마지막 자투리를 ACK 하고 한 번 더 기다린다.
+                if last_end != acked {
+                    app.ack = last_end;
+                    acked = last_end;
+                    h.send_packet(app.packet(tcpseg::ACK, &[]));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        got,
+        TOTAL,
+        "ACK 을 주면 끝까지 와야 한다 (log: {})",
+        h.log.joined()
+    );
+    assert!(
+        h.server_stats.snapshot().flow_stalls > 0,
+        "크레딧이 바닥나 실제로 기다린 적이 있어야 한다"
+    );
 }

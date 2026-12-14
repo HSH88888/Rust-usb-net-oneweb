@@ -28,9 +28,16 @@ pub const MAX_PAYLOAD: usize = 32 * 1024;
 ///
 /// * 1 — 1600바이트 프레임까지(≤ v1.0.2)
 /// * 2 — 32768바이트 프레임까지(v1.0.3~)
+/// * 3 — TCP 흐름 제어(`TCP_WINDOW` 크레딧) 사용(v2.0.2~)
 ///
-/// 상대가 어느 판인지 모르면 1로 본다 — 그래야 구버전 폰과 이어도 프레임이 잘리지 않는다.
-pub const PROTO_VER: u8 = 2;
+/// 판이 올라갈 때마다 "그 판부터 되는 것"이 하나씩 늘어나므로, 각 기능은 자기 판과
+/// 비교해 켠다. 상대가 어느 판인지 모르면 0 으로 두고 가장 옛 동작(1600·흐름 제어 없음)을
+/// 쓴다 — 그래야 구버전 폰과 이어도 프레임이 잘리지 않고 프로토콜이 어긋나지 않는다.
+pub const PROTO_VER: u8 = 3;
+
+/// 프레임을 32KB 까지 키운 판. 이 판 이상인 상대에게만 32KB 프레임을 보낸다
+/// (`PROTO_VER` 를 3 으로 올렸다고 32KB 를 못 받는 v2 상대에게 큰 프레임을 보내면 안 된다).
+pub const FRAME_VER_32K: u8 = 2;
 
 /// 구버전(프로토콜 1) 상대에게 보낼 때의 프레임 페이로드 상한.
 pub const LEGACY_PAYLOAD: usize = 1600;
@@ -47,6 +54,11 @@ pub mod msg {
     pub const TCP_DATA: u8 = 0x13;
     /// payload = 닫힘 사유 1바이트
     pub const TCP_CLOSE: u8 = 0x14;
+    /// 흐름 제어 크레딧(프로토콜 3~): payload = u32 BE 소비한 바이트 수(증분)
+    ///
+    /// 받는 폰이 로컬 앱에 실제로 넘겨준(앱이 ACK 한) 바이트만큼 크레딧을 돌려준다.
+    /// 주는 폰은 이 크레딧만큼만 `TCP_DATA` 를 보낼 수 있다.
+    pub const TCP_WINDOW: u8 = 0x15;
     /// UDP 흐름 생성: payload = dst_ip(4) dst_port(2)
     pub const UDP_OPEN: u8 = 0x20;
     /// payload = 데이터그램 본문
@@ -231,6 +243,18 @@ pub fn parse_open(payload: &[u8]) -> Option<([u8; 4], u16)> {
     ))
 }
 
+/// `TCP_WINDOW` 페이로드 — 소비한 바이트 수(증분, u32 BE).
+pub fn window_payload(consumed: u32) -> [u8; 4] {
+    consumed.to_be_bytes()
+}
+
+pub fn parse_window(payload: &[u8]) -> Option<u32> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]))
+}
+
 pub fn ping_payload(sent_ms: u64) -> [u8; 8] {
     sent_ms.to_be_bytes()
 }
@@ -365,5 +389,26 @@ mod tests {
         let p = hello_payload(ROLE_CLIENT);
         assert_eq!(p[0], PROTO_VER);
         assert_eq!(p[1], ROLE_CLIENT);
+    }
+
+    #[test]
+    fn window_payload_roundtrip() {
+        let f = Frame::new(msg::TCP_WINDOW, 12, &window_payload(32 * 1024));
+        let mut buf = Vec::new();
+        f.encode(&mut buf);
+        let back = decode(&buf).unwrap();
+        assert_eq!(back.typ, msg::TCP_WINDOW);
+        assert_eq!(parse_window(&back.payload), Some(32 * 1024));
+        assert_eq!(parse_window(&[]), None);
+        assert_eq!(parse_window(&[0, 0, 1]), None);
+        assert_eq!(parse_window(&u32::MAX.to_be_bytes()), Some(u32::MAX));
+    }
+
+    #[test]
+    fn protocol_versions_are_ordered() {
+        // 흐름 제어 판이 프레임 판보다 위에 있어야 한다 — 판으로 기능을 켜기 때문이다.
+        assert!(PROTO_VER > FRAME_VER_32K);
+        assert_eq!(FRAME_VER_32K, 2);
+        assert_eq!(PROTO_VER, 3);
     }
 }

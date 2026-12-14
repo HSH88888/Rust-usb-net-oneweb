@@ -85,7 +85,9 @@ public class MainActivity extends Activity {
     private TextView blockPill;
     private TextView netValue;
     private TextView guardValue;
+    private TextView todayLabel;
     private TextView todayValue;
+    private TextView capLabel;
     private TextView capValue;
     private TextView capPctValue;
     private TextView allowValue;
@@ -101,6 +103,8 @@ public class MainActivity extends Activity {
     private EditText searchInput;
     private Button unitMb;
     private Button unitGb;
+    private Button periodMonthly;
+    private Button periodDaily;
     private LinearLayout appList;
 
     private boolean nativeOk = true;
@@ -113,6 +117,7 @@ public class MainActivity extends Activity {
     private double txSpeed = 0;
 
     private boolean unitIsGb = true;
+    private int capPeriod = Guard.PERIOD_MONTHLY;
     private boolean usageOk = false;
     private long todayBytes = 0;
     private long todayAt = 0;
@@ -134,7 +139,8 @@ public class MainActivity extends Activity {
                 io.execute(new Runnable() {
                     @Override
                     public void run() {
-                        final long bytes = Usage.todayMobileBytes(getApplicationContext());
+                        final int period = new GuardStore(MainActivity.this).capPeriod();
+                        final long bytes = Usage.mobileBytes(getApplicationContext(), period);
                         final boolean ok = Usage.hasAccess(getApplicationContext());
                         runOnUiThread(new Runnable() {
                             @Override
@@ -154,6 +160,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 화면을 만들기 전에 저장된 한도 기준을 읽는다(기본값 = 한 달 기준).
+        capPeriod = new GuardStore(this).capPeriod();
         setContentView(buildUi());
         try {
             Native.version();
@@ -177,7 +185,9 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         usageOk = Usage.hasAccess(this);
+        capPeriod = new GuardStore(this).capPeriod();
         syncCapInput();
+        applyPeriodUi();
         handler.removeCallbacks(tick);
         handler.post(tick);
     }
@@ -424,8 +434,12 @@ public class MainActivity extends Activity {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         netValue = addRow(card, "현재 회선");
         guardValue = addRow(card, "차단 상태");
-        todayValue = addRow(card, "오늘 모바일");
-        capValue = addRow(card, "일일 한도");
+        TextView[] usageSlot = new TextView[1];
+        todayValue = addRow(card, Guard.usageLabel(capPeriod), usageSlot);
+        todayLabel = usageSlot[0];
+        TextView[] capSlot = new TextView[1];
+        capValue = addRow(card, Guard.limitLabel(capPeriod), capSlot);
+        capLabel = capSlot[0];
         capPctValue = addRow(card, "한도 사용률");
         allowValue = addRow(card, "허용 / 차단");
         sysValue = addRow(card, "자동 제외 서비스");
@@ -456,12 +470,35 @@ public class MainActivity extends Activity {
         permCard.addView(usageButton, permLp);
         root.addView(permCard, matchWidth(0, dp(2), 0, dp(2)));
 
-        // 일일 한도 입력
+        // 한도 입력 — 기준(한 달/하루) + 값 + 자동 차단
         LinearLayout capCard = new LinearLayout(this);
         capCard.setOrientation(LinearLayout.VERTICAL);
         capCard.setBackground(roundRect(CARD, dp(10), LINE));
         capCard.setPadding(dp(14), dp(10), dp(14), dp(10));
-        capCard.addView(textView("일일 한도 (넘으면 자동 차단)", 11, DIM, true));
+        capCard.addView(textView("한도 (넘으면 자동 차단)", 11, DIM, true));
+
+        capCard.addView(textView("한도 기준", 12, DIM, false));
+        LinearLayout periodRow = new LinearLayout(this);
+        periodRow.setOrientation(LinearLayout.HORIZONTAL);
+        periodRow.setGravity(Gravity.CENTER_VERTICAL);
+        periodRow.setPadding(0, dp(4), 0, dp(2));
+        periodMonthly = button(Guard.periodButton(Guard.PERIOD_MONTHLY), GREEN, 0xFF07240F);
+        periodDaily = button(Guard.periodButton(Guard.PERIOD_DAILY), 0xFF2A3542, TEXT);
+        periodMonthly.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectCapPeriod(Guard.PERIOD_MONTHLY);
+            }
+        });
+        periodDaily.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectCapPeriod(Guard.PERIOD_DAILY);
+            }
+        });
+        periodRow.addView(periodMonthly, weight(1f));
+        periodRow.addView(periodDaily, weight(1f));
+        capCard.addView(periodRow);
 
         LinearLayout capRow = new LinearLayout(this);
         capRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -516,7 +553,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 capInput.setText("");
                 new GuardStore(MainActivity.this).setCapBytes(0);
-                capHint.setText("일일 한도 없음");
+                capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
                 capHint.setTextColor(DIM);
                 UsbNetService.poke(MainActivity.this);
                 refreshBlock();
@@ -591,7 +628,49 @@ public class MainActivity extends Activity {
         root.addView(blockLogScroll, logLp);
 
         paintUnits();
+        paintPeriods();
         return scroll;
+    }
+
+    /** 한도 기준을 바꿔 저장하고 화면·서비스에 반영한다. */
+    private void selectCapPeriod(int period) {
+        capPeriod = period;
+        new GuardStore(this).setCapPeriod(period);
+        paintPeriods();
+        applyPeriodUi();
+        UsbNetService.poke(this);
+        refreshBlock();
+    }
+
+    private void paintPeriods() {
+        if (periodMonthly == null || periodDaily == null) {
+            return;
+        }
+        boolean monthly = capPeriod == Guard.PERIOD_MONTHLY;
+        periodMonthly.setBackground(roundRect(monthly ? GREEN : 0xFF2A3542, dp(10),
+                monthly ? GREEN : 0xFF2A3542));
+        periodMonthly.setTextColor(monthly ? 0xFF07240F : TEXT);
+        periodDaily.setBackground(roundRect(monthly ? 0xFF2A3542 : GREEN, dp(10),
+                monthly ? 0xFF2A3542 : GREEN));
+        periodDaily.setTextColor(monthly ? TEXT : 0xFF07240F);
+    }
+
+    /** 기준이 바뀌었을 때 상단 카드 행 이름·한도 힌트 문구를 맞춘다. */
+    private void applyPeriodUi() {
+        if (todayLabel != null) {
+            todayLabel.setText(Guard.usageLabel(capPeriod));
+        }
+        if (capLabel != null) {
+            capLabel.setText(Guard.limitLabel(capPeriod));
+        }
+        if (capHint != null) {
+            long cap = new GuardStore(this).capBytes();
+            capHint.setText(cap > 0
+                    ? Guard.limitLabel(capPeriod) + " " + Guard.bytes(cap) + " — 넘으면 자동으로 차단합니다"
+                    : Guard.limitLabel(capPeriod) + " 없음");
+            capHint.setTextColor(DIM);
+        }
+        paintPeriods();
     }
 
     private void paintUnits() {
@@ -694,9 +773,10 @@ public class MainActivity extends Activity {
         }
         new GuardStore(this).setCapBytes(bytes);
         if (bytes == 0) {
-            capHint.setText("일일 한도 없음");
+            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
         } else {
-            capHint.setText("일일 한도 " + Guard.bytes(bytes) + " — 넘으면 자동으로 차단합니다");
+            capHint.setText(Guard.limitLabel(capPeriod) + " " + Guard.bytes(bytes)
+                    + " — 넘으면 자동으로 차단합니다");
         }
         capHint.setTextColor(DIM);
         UsbNetService.poke(this);
@@ -929,19 +1009,23 @@ public class MainActivity extends Activity {
 
         netValue.setText(UsbNetService.networkLabel);
         guardValue.setText(status);
-        todayValue.setText(usageOk
-                ? Guard.bytes(todayBytes)
-                : Guard.bytes(todayBytes) + " (부팅 후 누적)");
-
         long cap = new GuardStore(this).capBytes();
+        // 한도가 있으면 서비스가 기준에 맞춰 읽은 값을, 없으면 화면이 폴링한 값을 보여 준다.
+        long used = cap > 0 ? UsbNetService.capUsedBytes : todayBytes;
+        todayLabel.setText(Guard.usageLabel(capPeriod));
+        capLabel.setText(Guard.limitLabel(capPeriod));
+        todayValue.setText(usageOk
+                ? Guard.bytes(used)
+                : Guard.bytes(used) + " (부팅 후 누적)");
+
         capValue.setText(cap > 0 ? Guard.bytes(cap) : "없음");
         if (cap > 0 && !usageOk) {
             // 권한이 없으면 부팅 후 누적값이라 사용률을 믿을 수 없다 — 자동 차단도 켜지 않는다.
             capPctValue.setText("권한 필요");
             capPctValue.setTextColor(AMBER);
         } else if (cap > 0) {
-            double pct = Guard.percent(todayBytes, cap);
-            int level = Guard.capLevel(todayBytes, cap);
+            double pct = Guard.percent(used, cap);
+            int level = Guard.capLevel(used, cap);
             capPctValue.setText(String.format(Locale.US, "%.1f%%", pct));
             capPctValue.setTextColor(level == Guard.LEVEL_EXCEEDED ? RED
                     : level == Guard.LEVEL_CRITICAL ? AMBER
@@ -972,7 +1056,7 @@ public class MainActivity extends Activity {
         long cap = new GuardStore(this).capBytes();
         if (cap <= 0) {
             capInput.setText("");
-            capHint.setText("일일 한도 없음");
+            capHint.setText(Guard.limitLabel(capPeriod) + " 없음");
             capHint.setTextColor(DIM);
             return;
         }
@@ -984,7 +1068,8 @@ public class MainActivity extends Activity {
             capInput.setText(String.valueOf(cap / 1_000_000L));
         }
         paintUnits();
-        capHint.setText("일일 한도 " + Guard.bytes(cap) + " — 넘으면 자동으로 차단합니다");
+        capHint.setText(Guard.limitLabel(capPeriod) + " " + Guard.bytes(cap)
+                + " — 넘으면 자동으로 차단합니다");
         capHint.setTextColor(DIM);
     }
 
@@ -1058,6 +1143,11 @@ public class MainActivity extends Activity {
     // --- 작은 도우미 -------------------------------------------------------
 
     private TextView addRow(LinearLayout parent, String label) {
+        return addRow(parent, label, null);
+    }
+
+    /** 행을 만들고, `labelOut` 이 있으면 왼쪽 이름표 TextView 를 담아 준다(기준에 따라 이름이 바뀌는 행). */
+    private TextView addRow(LinearLayout parent, String label, TextView[] labelOut) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(4), 0, dp(4));
@@ -1072,6 +1162,9 @@ public class MainActivity extends Activity {
         row.addView(l);
         row.addView(v);
         parent.addView(row);
+        if (labelOut != null && labelOut.length > 0) {
+            labelOut[0] = l;
+        }
         return v;
     }
 

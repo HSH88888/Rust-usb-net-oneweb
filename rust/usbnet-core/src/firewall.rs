@@ -161,7 +161,7 @@ pub fn unpack(v: i32) -> (Tunnel, Reason) {
     (Tunnel::from_i32(v & 0xFF), Reason::from_i32((v >> 8) & 0xFF))
 }
 
-// --- 일일 한도 ------------------------------------------------------------
+// --- 한도 -----------------------------------------------------------------
 
 /// 한도 단계. 값은 Java `Guard.LEVEL_*` 와 같다.
 pub const LEVEL_UNSET: i32 = 0;
@@ -170,7 +170,25 @@ pub const LEVEL_WARNING: i32 = 2;
 pub const LEVEL_CRITICAL: i32 = 3;
 pub const LEVEL_EXCEEDED: i32 = 4;
 
-/// 오늘 사용량과 한도로 단계를 정한다. 한도 0 은 "한도 없음"이다.
+/// 한도 기준 — 한 달(기본) 또는 하루. 값은 Java `Guard.PERIOD_*` 와 같다.
+///
+/// 기준은 **어느 구간의 사용량을 한도와 비교하는가**만 정한다(한 달이면 이번 달 1일부터,
+/// 하루면 오늘 0시부터). 비교·차단 규칙(`cap_level`, `cap_exceeded`, `decide`)은 같다.
+/// 구간 사용량을 읽는 일은 안드로이드 `NetworkStatsManager` 몫이라 자바가 맡고,
+/// 코어는 넘어온 값으로 판단한다.
+pub const CAP_PERIOD_MONTHLY: u8 = 0;
+pub const CAP_PERIOD_DAILY: u8 = 1;
+
+/// 정수 하나(자바에서 온 값)를 한도 기준으로 — 1 이 아니면 한 달 기준(기본값).
+pub fn cap_period(v: i32) -> u8 {
+    if v == CAP_PERIOD_DAILY as i32 {
+        CAP_PERIOD_DAILY
+    } else {
+        CAP_PERIOD_MONTHLY
+    }
+}
+
+/// 사용량과 한도로 단계를 정한다. 한도 0 은 "한도 없음"이다.
 ///
 /// 경계는 화면 안내와 같다 — 70% 주의, 90% 거의 다 씀, 100% 초과.
 pub fn cap_level(used: u64, limit: u64) -> i32 {
@@ -328,6 +346,27 @@ mod tests {
         assert!(!cap_exceeded(12_345, 0));
         assert_eq!(cap_percent(12_345, 0), 0.0);
         assert_eq!(cap_remaining(12_345, 0), 0);
+    }
+
+    #[test]
+    fn cap_period_defaults_to_monthly() {
+        // 저장된 기준이 없거나 이상한 값이면 한 달 기준이다.
+        assert_eq!(cap_period(0), CAP_PERIOD_MONTHLY);
+        assert_eq!(cap_period(-1), CAP_PERIOD_MONTHLY);
+        assert_eq!(cap_period(7), CAP_PERIOD_MONTHLY);
+        assert_eq!(cap_period(1), CAP_PERIOD_DAILY);
+    }
+
+    #[test]
+    fn monthly_cap_is_judged_with_the_same_rule() {
+        // 한 달 한도(예: 5GB)도 하루 한도와 똑같은 규칙으로 판단한다.
+        let limit = 5_000_000_000u64;
+        assert_eq!(cap_level(0, limit), LEVEL_OK);
+        assert_eq!(cap_level(3_600_000_000, limit), LEVEL_WARNING);
+        assert_eq!(cap_level(4_800_000_000, limit), LEVEL_CRITICAL);
+        assert_eq!(cap_level(5_000_000_000, limit), LEVEL_EXCEEDED);
+        assert!(cap_exceeded(5_200_000_000, limit));
+        assert!(!cap_exceeded(4_999_999_999, limit));
     }
 
     #[test]

@@ -39,6 +39,32 @@ final class Guard {
     static final int LEVEL_CRITICAL = 3;
     static final int LEVEL_EXCEEDED = 4;
 
+    // --- 한도 기준 ---------------------------------------------------------
+
+    /** 한 달 기준(기본) — 이번 달 1일 00:00 부터 지금까지를 한도와 비교한다. */
+    static final int PERIOD_MONTHLY = 0;
+    /** 하루 기준 — 오늘 0시 부터 지금까지를 비교한다. */
+    static final int PERIOD_DAILY = 1;
+
+    static String periodName(int period) {
+        return period == PERIOD_DAILY ? "하루" : "한 달";
+    }
+
+    /** 토글 버튼 글자. */
+    static String periodButton(int period) {
+        return periodName(period) + " 기준";
+    }
+
+    /** 상단 카드의 사용량 행 이름 — 기준에 맞춰 바뀐다. */
+    static String usageLabel(int period) {
+        return period == PERIOD_DAILY ? "오늘 모바일" : "이번 달 모바일";
+    }
+
+    /** 상단 카드의 한도 행 이름 — 기준에 맞춰 바뀐다. */
+    static String limitLabel(int period) {
+        return period == PERIOD_DAILY ? "일일 한도" : "월간 한도";
+    }
+
     static int tunnel(int packed) {
         return packed & 0xFF;
     }
@@ -72,6 +98,11 @@ final class Guard {
 
     /** 화면에 보여 줄 상태 문장. */
     static String reasonLabel(int reason, int allowCount) {
+        return reasonLabel(reason, allowCount, PERIOD_MONTHLY);
+    }
+
+    /** 화면에 보여 줄 상태 문장(한도 기준을 반영). */
+    static String reasonLabel(int reason, int allowCount, int period) {
         switch (reason) {
             case REASON_USB_CLIENT:
                 return "USB 터널로 인터넷 받는 중 — 차단은 USB 뒤로 미룹니다";
@@ -86,7 +117,9 @@ final class Guard {
             case REASON_BLOCK_CELLULAR:
                 return "모바일 데이터 차단 중 · 허용 " + allowCount + "개";
             case REASON_BLOCK_CAP:
-                return "오늘 한도를 넘어 차단 중 · 허용 " + allowCount + "개";
+                // 한도 초과면 허용 앱까지 전부 막히므로 "허용 N개"를 붙이지 않는다.
+                return (period == PERIOD_DAILY ? "오늘" : "이번 달")
+                        + " 한도 초과로 전체 차단 중";
             case REASON_BLOCK_OTHER:
                 return "모바일 데이터 차단 중 · 허용 " + allowCount + "개";
             default:
