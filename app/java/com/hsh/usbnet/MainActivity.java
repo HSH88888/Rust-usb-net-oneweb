@@ -1218,7 +1218,8 @@ public class MainActivity extends Activity {
         blockPill.setText("●  " + status);
         if (active) {
             blockPill.setTextColor(BLUE);
-        } else if (reason == Guard.REASON_USB_CLIENT || reason == Guard.REASON_WIFI) {
+        } else if (reason == Guard.REASON_USB_CLIENT || reason == Guard.REASON_USB_SERVER
+                || reason == Guard.REASON_WIFI) {
             blockPill.setTextColor(AMBER);
         } else if (reason == Guard.REASON_BLOCK_CAP) {
             blockPill.setTextColor(RED);

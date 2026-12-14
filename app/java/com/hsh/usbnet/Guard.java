@@ -32,6 +32,8 @@ final class Guard {
     static final int REASON_BLOCK_CELLULAR = 6;
     static final int REASON_BLOCK_CAP = 7;
     static final int REASON_BLOCK_OTHER = 8;
+    /** USB 인터넷 주는 중 — 차단 VPN 을 USB 가 끝날 때까지 미룬다. */
+    static final int REASON_USB_SERVER = 9;
 
     static final int LEVEL_UNSET = 0;
     static final int LEVEL_OK = 1;
@@ -84,6 +86,10 @@ final class Guard {
         if (allowCount <= 0) {
             return REASON_NO_ALLOWLIST << 8 | TUNNEL_NONE;
         }
+        if (session == UsbNetService.SESSION_USB_SERVER) {
+            // 주는 폰은 이 VPN 을 쓰지 않는다 — 차단 VPN 이 남아 있으면 공유에 간섭한다.
+            return REASON_USB_SERVER << 8 | TUNNEL_NONE;
+        }
         if (kind == Networks.KIND_NONE) {
             return REASON_NO_NETWORK << 8 | TUNNEL_NONE;
         }
@@ -106,6 +112,8 @@ final class Guard {
         switch (reason) {
             case REASON_USB_CLIENT:
                 return "USB 터널로 인터넷 받는 중 — 차단은 USB 뒤로 미룹니다";
+            case REASON_USB_SERVER:
+                return "USB 인터넷 주는 중 — 차단은 USB 뒤로 미룹니다";
             case REASON_DISABLED:
                 return "차단 꺼짐";
             case REASON_NO_ALLOWLIST:

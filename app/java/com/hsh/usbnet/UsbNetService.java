@@ -32,6 +32,9 @@ import java.util.List;
  *       이때 회선 변화 콜백은 절대 이 VPN 을 건드리지 않는다(가드).</li>
  *   <li><b>데이터 차단</b>: VPN 은 블랙홀. 허용 앱은 `addDisallowedApplication` 으로 VPN 밖에서
  *       통신하고, 나머지 앱의 패킷은 TUN 으로 들어와 Rust 드레인이 그대로 버린다.</li>
+ *   <li><b>USB 인터넷 주기(서버)</b>: 주는 폰은 VPN 을 쓰지 않는다(중계는 `std::net`). 차단
+ *       VPN 이 켜져 있으면(특히 한도 초과) USB 공유에 간섭하므로 주는 동안은 내리고,
+ *       주기를 멈추면 `reapply` 가 스스로 다시 켠다.</li>
  *   <li><b>USB 중지·케이블 끊김</b>: 같은 서비스 안에서 곧바로 블랙홀로 내려가 모바일 데이터
  *       누수를 막는다(차단이 켜져 있고 모바일·한도 초과일 때).</li>
  *   <li><b>와이파이</b>: 차단 VPN 을 자동으로 풀고, 모바일로 돌아오면 다시 켠다.</li>
@@ -65,6 +68,15 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     /** USB 가 끊긴 채 이만큼 지나면 차단 VPN 으로 내려간다(그 전엔 자동 재연결을 기다린다). */
     private static final long USB_GRACE_MS = 12_000L;
+    /**
+     * 이번 세션에서 USB 가 **한 번도 붙기 전**에 기다리는 시간.
+     *
+     * <p>처음 연결할 때는 권한 창이 뜨고 AOA 재열거가 일어나며 액세서리가 잠깐 분리됐다 붙는다.
+     * 그 사이에 12초짜리 시계가 돌면 기기를 찾기도 전에 "차단 모드"로 내려가 버린다.</p>
+     */
+    private static final long USB_GRACE_FIRST_MS = 30_000L;
+    /** 재탐색이 도는 동안 차단 전환을 미룰 수 있는 최대 횟수(무한정 미루지 않는다). */
+    private static final int USB_GRACE_DEFER_MAX = 3;
     /** 한도 확인 주기. */
     private static final long CAP_TICK_MS = 20_000L;
 
@@ -113,6 +125,10 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     /** 한도 초과를 이미 로그에 남겼는가 — 넘는 순간 한 번만. */
     private boolean capOverLogged = false;
     private boolean capTicking;
+    /** 이번 USB 세션에서 한 번이라도 붙은 적이 있는가 — 첫 연결 전에는 더 오래 기다린다. */
+    private boolean usbEverConnected = false;
+    /** 재탐색 때문에 차단 전환을 미룬 횟수. */
+    private int usbGraceDefers = 0;
 
     /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로. */
     public static void connectUsb() {
@@ -250,6 +266,8 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         role = newRole;
         mode = newRole;
         usbVpnSuspended = false;
+        usbEverConnected = false;
+        usbGraceDefers = 0;
 
         int tunFd = -1;
         if (newRole == ROLE_CLIENT) {
@@ -358,6 +376,8 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         running = false;
         mode = -1;
         usbStatus = "미연결";
+        usbEverConnected = false;
+        usbGraceDefers = 0;
         if (vpnKind == VPN_USB) {
             closeVpn(why);
         }
@@ -729,6 +749,8 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     @Override
     public void onUsbUp(String how) {
         usbStatus = how;
+        usbEverConnected = true;
+        usbGraceDefers = 0;
         main.removeCallbacks(usbGrace);
         updateNotification();
     }
@@ -739,23 +761,38 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         lastError = reason;
         updateNotification();
         // 케이블은 그대로인데 끊긴 경우 UsbLink 가 1초 뒤 스스로 다시 붙는다.
-        // 그동안 USB VPN 이 그대로 있으면 모바일 데이터로 새지 않는다. 다만 12초 넘게
+        // 그동안 USB VPN 이 그대로 있으면 모바일 데이터로 새지 않는다. 다만 기다려도
         // 붙지 못하면 차단이 켜져 있을 때 블랙홀로 내려가 허용 앱이라도 쓰게 한다.
+        //
+        // 첫 연결도 못 한 채 권한 창·AOA 재열거·재탐색이 도는 중이면 아직 내릴 때가 아니다.
+        // 섣불리 내리면 재탐색이 기기를 찾아도 화면은 이미 "차단 모드"가 된다.
         if (!running || mode != ROLE_CLIENT) {
             return;
         }
         main.removeCallbacks(usbGrace);
-        main.postDelayed(usbGrace, USB_GRACE_MS);
+        main.postDelayed(usbGrace, graceFor());
     }
 
-    /** 케이블이 12초 넘게 붙지 못했을 때 — 받기를 접고 차단으로 내려간다. */
+    /** 지금 기다려야 하는 시간 — 첫 연결 전이면 더 길게 본다. */
+    private long graceFor() {
+        return usbEverConnected ? USB_GRACE_MS : USB_GRACE_FIRST_MS;
+    }
+
+    /** 기다려도 USB 가 붙지 않았을 때 — 받기를 접고 차단으로 내려간다. */
     private final Runnable usbGrace = new Runnable() {
         @Override
         public void run() {
             if (!running || mode != ROLE_CLIENT || !"미연결".equals(usbStatus)) {
                 return;
             }
-            AppLog.add("USB 연결이 12초째 없습니다 — 차단 모드로 내려갑니다");
+            if (link != null && link.isSearching() && usbGraceDefers < USB_GRACE_DEFER_MAX) {
+                // 권한 응답·AOA 재열거·재탐색이 아직 도는 중 — 조금 더 기다린다.
+                usbGraceDefers++;
+                AppLog.add("USB 를 아직 찾는 중입니다 — 차단 모드로 내려가지 않고 조금 더 기다립니다");
+                main.postDelayed(this, graceFor());
+                return;
+            }
+            AppLog.add("USB 연결이 계속 없습니다 — 차단 모드로 내려갑니다");
             restoreClient = true;
             stopUsb("USB 연결 끊김");
             reapply("USB 연결 끊김");

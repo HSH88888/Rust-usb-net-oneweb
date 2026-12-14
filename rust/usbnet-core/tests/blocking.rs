@@ -2,6 +2,7 @@
 //!
 //! `UsbNetService` 가 실제로 밟는 순서를 그대로 따라간다:
 //! 켜기 → 와이파이/모바일 전환 → USB 인터넷 받기 → 중지 → 한도 초과.
+//! USB 인터넷 주기(서버) 중에는 차단 VPN 을 내리고 정지하면 되돌리는지도 함께 본다.
 //! 각 단계에서 VPN 이 무엇으로 열려야 하는지(USB 터널 / 블랙홀 / 없음)와
 //! 그 사유를 확인하고, 블랙홀 드레인이 패킷을 실제로 버리는지도 함께 본다.
 
@@ -46,6 +47,17 @@ fn service_walkthrough_matches_the_intended_states() {
     let mut usb_client = input(NetworkKind::Cellular, true, 4);
     usb_client.session = Session::UsbClient;
     assert_eq!(mode(&usb_client), (Tunnel::Usb, Reason::UsbClient));
+
+    // 3-1) 인터넷을 **주는** 중에는 차단 VPN 을 내린다 — 남아 있으면 공유에 간섭한다.
+    let mut usb_server = input(NetworkKind::Cellular, true, 4);
+    usb_server.session = Session::UsbServer;
+    assert_eq!(mode(&usb_server), (Tunnel::None, Reason::UsbServer));
+    // 정지하면(stopUsb → reapply) 세션이 Idle 로 돌아가 차단이 스스로 다시 켜진다.
+    usb_server.session = Session::Idle;
+    assert_eq!(
+        mode(&usb_server),
+        (Tunnel::Blackhole, Reason::BlockCellular)
+    );
 
     // 4) USB 를 중지하면(세션 없음) 곧바로 블랙홀로 돌아온다 — 데이터 누수 없음.
     assert_eq!(

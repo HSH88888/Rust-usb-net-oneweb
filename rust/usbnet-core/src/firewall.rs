@@ -9,11 +9,12 @@
 //! 2. 차단 스위치가 꺼져 있으면 터널 없음.
 //! 3. 허용 앱이 하나도 없으면 터널 없음 — 아무것도 허용하지 않은 채 0.0.0.0/0 을
 //!    블랙홀로 덮으면 전화가 먹통이 된다.
-//! 4. 회선별: 연결 없음 → 없음, 와이파이 → 없음(자동 해제), 모바일(또는 기타) → 블랙홀.
+//! 4. **USB 인터넷 주기(서버) 중**이면 차단 VPN 을 내린다 — 주는 폰은 중계를 `std::net`
+//!    으로 하므로 VPN 이 필요 없고, 차단 VPN(특히 한도 초과로 0.0.0.0/0 을 덮은 것)이
+//!    켜진 채 남아 있으면 USB 인터넷 공유와 간섭한다. 사유는 `USB 주는 중` 으로 남기고,
+//!    `stopUsb` 뒤 `reapply` 가 부르면 5번 규칙으로 자동 복원된다.
+//! 5. 회선별: 연결 없음 → 없음, 와이파이 → 없음(자동 해제), 모바일(또는 기타) → 블랙홀.
 //!    모바일에서 오늘 한도를 넘었으면 사유만 `한도 초과` 로 남긴다(결과는 같은 블랙홀).
-//!
-//! USB 인터넷 **주기(서버)** 중에는 이 앱이 VPN 을 쓰지 않으므로(중계는 `std::net`) 차단
-//! VPN 을 함께 켤 수 있다 — 그래서 서버 세션은 1번 규칙에 걸리지 않고 4번까지 내려온다.
 
 /// 현재 인터넷 회선 종류. 값은 Java `Networks.KIND_*` 와 같아야 한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,8 @@ pub enum Reason {
     BlockCellular = 6,
     BlockCap = 7,
     BlockOther = 8,
+    /// USB 인터넷 주는 중 — 차단 VPN 을 USB 가 끝날 때까지 미룬다.
+    UsbServer = 9,
 }
 
 impl Reason {
@@ -98,6 +101,7 @@ impl Reason {
             6 => Reason::BlockCellular,
             7 => Reason::BlockCap,
             8 => Reason::BlockOther,
+            9 => Reason::UsbServer,
             _ => Reason::Idle,
         }
     }
@@ -136,6 +140,10 @@ pub fn decide(input: &Input) -> (Tunnel, Reason) {
     }
     if input.allowlist == 0 {
         return (Tunnel::None, Reason::NoAllowlist);
+    }
+    if input.session == Session::UsbServer {
+        // 주는 폰은 이 VPN 을 쓰지 않는다 — 차단 VPN 이 남아 있으면 공유에 간섭한다.
+        return (Tunnel::None, Reason::UsbServer);
     }
     match input.kind {
         NetworkKind::None => (Tunnel::None, Reason::NoNetwork),
@@ -301,11 +309,45 @@ mod tests {
     }
 
     #[test]
-    fn usb_server_still_blocks_mobile_data() {
-        // 주는 폰은 VPN 을 쓰지 않으므로(중계는 std::net) 차단 VPN 을 함께 켤 수 있다.
+    fn usb_server_suspends_the_block_vpn() {
+        // 주는 폰은 VPN 을 쓰지 않는다(중계는 std::net) — 차단 VPN 을 켜 둔 채로 두면
+        // USB 인터넷 공유에 간섭하므로 자동으로 내리고 사유만 남긴다.
         let mut i = input(NetworkKind::Cellular, true, 2);
         i.session = Session::UsbServer;
-        assert_eq!(decide(&i), (Tunnel::Blackhole, Reason::BlockCellular));
+        assert_eq!(decide(&i), (Tunnel::None, Reason::UsbServer));
+    }
+
+    #[test]
+    fn usb_server_suspends_even_when_the_cap_is_exceeded() {
+        // 한도 초과로 0.0.0.0/0 을 덮은 상태여도 주는 동안은 내린다.
+        let mut i = input(NetworkKind::Cellular, true, 3);
+        i.session = Session::UsbServer;
+        i.cap_exceeded = true;
+        assert_eq!(decide(&i), (Tunnel::None, Reason::UsbServer));
+    }
+
+    #[test]
+    fn usb_server_does_not_hide_a_switch_that_is_off_or_an_empty_allowlist() {
+        // 스위치가 꺼졌거나 허용 앱이 없으면 그 안내를 그대로 보여 준다(둘 다 터널 없음).
+        let mut off = input(NetworkKind::Cellular, false, 3);
+        off.session = Session::UsbServer;
+        assert_eq!(decide(&off), (Tunnel::None, Reason::Disabled));
+        let mut empty = input(NetworkKind::Cellular, true, 0);
+        empty.session = Session::UsbServer;
+        assert_eq!(decide(&empty), (Tunnel::None, Reason::NoAllowlist));
+    }
+
+    #[test]
+    fn stopping_the_usb_server_restores_the_block_again() {
+        // startUsb → decide → stopUsb → reapply 순서에서 차단이 스스로 돌아와야 한다.
+        let mut while_serving = input(NetworkKind::Cellular, true, 2);
+        while_serving.session = Session::UsbServer;
+        assert_eq!(decide(&while_serving), (Tunnel::None, Reason::UsbServer));
+        while_serving.session = Session::Idle;
+        assert_eq!(
+            decide(&while_serving),
+            (Tunnel::Blackhole, Reason::BlockCellular)
+        );
     }
 
     #[test]
@@ -326,6 +368,7 @@ mod tests {
                 Reason::BlockCellular,
                 Reason::BlockCap,
                 Reason::BlockOther,
+                Reason::UsbServer,
             ] {
                 assert_eq!(unpack(pack(t, r)), (t, r));
             }

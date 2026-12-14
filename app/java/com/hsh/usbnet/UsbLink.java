@@ -106,6 +106,15 @@ public final class UsbLink {
     static final String ORDER_STEP1 = "① 양쪽 폰에서 [인터넷 주기] / [인터넷 받기] 선택";
     static final String ORDER_STEP2 = "② USB-C 케이블 연결";
 
+    /**
+     * 권한 허용 직후 자동 재탐색 간격·횟수(300ms × 10 = 3초).
+     *
+     * <p>AOA 전환·재열거가 끝나기 전에 권한 응답이 먼저 오면 기기 목록이 비어 있어
+     * 연결이 한 번에 안 된다 — 그때 "미연결"로 멈추지 않도록 잠깐씩 다시 찾는다.</p>
+     */
+    private static final long RESCAN_DELAY_MS = 300L;
+    private static final int RESCAN_MAX_TRIES = 10;
+
     private final Object stateLock = new Object();
     private int state = ST_IDLE;
     /** 권한 응답을 기다리는 대상 키(같은 대상에 두 번 요청하지 않는다). */
@@ -114,6 +123,10 @@ public final class UsbLink {
     /** 자동 재연결 진행 상태. */
     private int reconnectTries;
     private boolean reconnectScheduled;
+
+    /** 권한 허용 직후 재탐색 진행 상태(300ms × 10). */
+    private int rescanTries;
+    private boolean rescanScheduled;
     /**
      * 케이블이 물리적으로 뽑힌 상태.
      *
@@ -274,6 +287,7 @@ public final class UsbLink {
         main.removeCallbacks(reconnectTask);
         reconnectScheduled = false;
         reconnectTries = 0;
+        cancelRescan();
         physicallyDetached = false;
         unregisterReceivers();
         if (chan != null) {
@@ -488,9 +502,78 @@ public final class UsbLink {
                 ? "USB 권한 응답: "
                 : "USB 권한 응답(플래그 없음): ") + (granted ? "허용" : "거부"));
         if (granted) {
-            connect();
+            // 권한 창이 닫히는 찰나에는 AOA 재열거로 기기 목록이 비어 있을 수 있다.
+            // 한 번 실패하고 "미연결"로 멈추지 않도록 잠깐씩 다시 찾는다.
+            startPermissionRescan();
         } else {
             setStatus("USB 권한이 거부되었습니다 — 케이블을 다시 꽂아 주세요");
+        }
+    }
+
+    /**
+     * 권한을 허용받은 직후의 재탐색 — 급하게 한 번, 이어서 300ms 간격으로 최대 10회(3초).
+     *
+     * <p>실기기 로그에서 `USB 권한을 요청합니다` 직후 `USB 기기 분리됨` 이 먼저 뜨고 이어
+     * `USB 권한 응답: 허용` 이 들어오면, 그 찰나의 기기 목록이 비어 있어 connect() 가
+     * 기기를 못 찾고 그대로 "미연결" 로 멈췄다. 이제는 아직 연결되지 않았을 때(chan == null)
+     * 만 다시 찾고, 붙으면(startPumps) · 중지하면(stop) 예약을 지운다.</p>
+     */
+    private void startPermissionRescan() {
+        cancelRescan();
+        connect(); // 급하게 먼저 한 번(연결되면 아래 예약은 걸지 않는다)
+        if (running && chan == null) {
+            scheduleRescan();
+        }
+    }
+
+    private void scheduleRescan() {
+        if (!running || chan != null || rescanScheduled) {
+            return;
+        }
+        rescanScheduled = true;
+        main.postDelayed(rescanTask, RESCAN_DELAY_MS);
+    }
+
+    private void cancelRescan() {
+        main.removeCallbacks(rescanTask);
+        rescanScheduled = false;
+        rescanTries = 0;
+    }
+
+    /**
+     * 권한 허용 뒤 기기를 다시 찾는다. 이미 다른 경로가 연결을 진행 중이면
+     * {@link #beginAttempt()} 가 막으므로 중복 연결이 생기지 않는다.
+     */
+    private final Runnable rescanTask = new Runnable() {
+        @Override
+        public void run() {
+            rescanScheduled = false;
+            if (!running || chan != null) {
+                rescanTries = 0;
+                return; // 붙었거나 사용자가 중지했다.
+            }
+            if (rescanTries >= RESCAN_MAX_TRIES) {
+                rescanTries = 0;
+                setStatus("USB 권한은 허용됐지만 기기를 찾지 못했습니다 — " + ORDER_STEP2 + " 를 해 보세요");
+                return;
+            }
+            rescanTries++;
+            connect(true); // 조용히 — 같은 안내를 300ms 마다 로그에 쌓지 않는다.
+            if (running && chan == null) {
+                scheduleRescan();
+            }
+        }
+    };
+
+    /**
+     * 권한 응답·AOA 재열거·재탐색을 아직 기다리는 중인가.
+     *
+     * <p>`UsbNetService` 가 이 값으로 "첫 연결이 끝나기 전"을 알아보고, 그동안은
+     * 차단 모드로 섣부리 내려가지 않는다.</p>
+     */
+    public boolean isSearching() {
+        synchronized (stateLock) {
+            return permKey != null || state == ST_CONNECTING || rescanScheduled;
         }
     }
 
@@ -721,10 +804,11 @@ public final class UsbLink {
     private void startPumps(UsbChan c, String how) {
         chan = c;
         markUp();
-        // 붙었으니 재연결 예약·횟수를 지운다.
+        // 붙었으니 재연결·재탐색 예약과 횟수를 지운다.
         main.removeCallbacks(reconnectTask);
         reconnectScheduled = false;
         reconnectTries = 0;
+        cancelRescan();
         physicallyDetached = false;
         linkName = how;
         onNote(how);
