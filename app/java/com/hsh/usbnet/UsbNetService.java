@@ -113,6 +113,12 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private ConnectivityManager.NetworkCallback netCallback;
     /** 마지막으로 로그에 남긴 차단 상태 — 같은 상태를 20초마다 다시 찍지 않으려고. */
     private String lastLoggedStatus = null;
+    /** applyUnderlyingNetworks 가 마지막으로 고른 회선과 그때의 VPN 종류 — 같은 값을 되풀이해 넣지 않으려고. */
+    private int lastAppliedKind = -1;
+    private Network lastUnderlying = null;
+    /** 로그에 쓰는 "지금 VPN 이 어느 회선 위에 있는지" 한 줄. */
+    private String underlyingNote = "";
+    private String lastUnderlyingNote = "";
     /** 한도 초과를 이미 로그에 남겼는가 — 넘는 순간 한 번만. */
     private boolean capOverLogged = false;
     private boolean capTicking;
@@ -579,38 +585,71 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         vpnKind = VPN_NONE;
         establishedFor = "";
         guardActive = false;
+        // 다음에 VPN 을 열 때는 underlying 을 다시 계산해 알린다.
+        lastAppliedKind = -1;
+        lastUnderlying = null;
         if (why != null) {
             AppLog.add("VPN 닫기: " + why);
         }
     }
 
-    /** 이 폰을 실제로 인터넷에 내보내는 회선을 VPN 에 알려 준다(삼성 One UI 에서 중요). */
+    /**
+     * 이 폰을 실제로 인터넷에 내보내는 회선을 VPN 에 알려 준다(삼성 One UI 에서 중요).
+     *
+     * <ul>
+     *   <li><b>물리 회선(와이파이·모바일·이더넷)이 살아 있으면</b> — USB 터널이든 차단이든
+     *       그 회선을 그대로 {@code underlying} 으로 알린다. USB 로 인터넷을 받는 폰이라도
+     *       와이파이/LTE 를 켜 두면 안드로이드가 이 VPN 을 *실제 회선 위에 얹힌* 것으로 보고
+     *       {@code NET_CAPABILITY_VALIDATED} 를 유지한다(실제 트래픽은 여전히 0.0.0.0/0 → USB
+     *       터널로 나간다 — underlying 은 "밑에 회선이 있다"는 표시일 뿐).</li>
+     *   <li><b>물리 회선이 없을 때</b> — USB 터널은 {@code new Network[0]}("이 VPN 이 스스로
+     *       회선이다": 안드로이드가 USB 터널로 직접 generate_204 검증을 돌려 VALIDATED 를 붙인다),
+     *       차단 VPN 은 {@code null}("시스템이 알아서 정한다").</li>
+     * </ul>
+     */
+    @SuppressWarnings("deprecation")
+    private void applyUnderlyingNetworks() {
+        Network underlying = findPhysicalNetwork();
+        if (vpnKind == lastAppliedKind && sameNetwork(underlying, lastUnderlying)) {
+            // 이미 같은 회선으로 알려 두었다 — 회선 콜백마다 되풀이하면 VPN 설정이 계속 흔들린다.
+            return;
+        }
+        try {
+            if (underlying != null) {
+                setUnderlyingNetworks(new Network[] {underlying});
+                underlyingNote = "물리 회선 위(" + physicalLabel(underlying) + ")";
+            } else if (vpnKind == VPN_USB) {
+                setUnderlyingNetworks(new Network[0]);
+                underlyingNote = "독자 회선(물리 회선 없음)";
+            } else {
+                setUnderlyingNetworks(null);
+                underlyingNote = "시스템 자동";
+            }
+        } catch (Exception e) {
+            AppLog.add("setUnderlyingNetworks 실패: " + e);
+            return;
+        }
+        lastAppliedKind = vpnKind;
+        lastUnderlying = underlying;
+        if (!underlyingNote.equals(lastUnderlyingNote)) {
+            lastUnderlyingNote = underlyingNote;
+            AppLog.add("VPN 회선(underlying): " + underlyingNote);
+        }
+    }
+
+    /**
+     * VPN 이 아닌 실제 인터넷 회선 하나를 고른다. 여러 개면 **인터넷 검증을 이미 통과한**
+     * 회선(VALIDATED, 보통 실제로 트래픽이 나가는 쪽)을 먼저 쓰고, 없으면 첫 회선을 쓴다.
+     */
     // getAllNetworks() 는 API 31 에서 대체 표시가 붙었지만, VPN 회선을 빼고 실제 회선을
     // 고르려면 지금도 이 방법뿐이다.
     @SuppressWarnings("deprecation")
-    private void applyUnderlyingNetworks() {
-        if (vpnKind == VPN_USB) {
-            // **USB 터널은 물리 회선을 underlying 으로 두지 않는다(빈 배열).**
-            //
-            // 예전에는 와이파이/모바일이 꺼져 있으면 underlying == null 이 되어
-            // setUnderlyingNetworks(null) 이 불렸다. null 은 "시스템이 알아서 정한다"라서 안드로이드는
-            // 이 VPN 을 다른 회선 위에 얹힌 것으로 보고, 그 회선이 없으니 인터넷 검증
-            // (NET_CAPABILITY_VALIDATED)을 통과시키지 못했다 — 그래서 유튜브·크롬이 "연결되지 않음"
-            // 으로 떴다. 빈 배열은 "이 VPN 은 자기 회선을 스스로 갖는다"는 뜻이라, 안드로이드가
-            // USB 터널을 통해 직접 generate_204 검증을 돌려 온라인(VALIDATED)으로 넘어간다.
-            // (차단 VPN 은 아래처럼 실제 회선을 그대로 underlying 으로 둔다.)
-            try {
-                setUnderlyingNetworks(new Network[0]);
-            } catch (Exception e) {
-                AppLog.add("setUnderlyingNetworks 실패: " + e);
-            }
-            return;
-        }
+    private Network findPhysicalNetwork() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
-            return;
+            return null;
         }
-        Network underlying = null;
+        Network first = null;
         try {
             for (Network n : cm.getAllNetworks()) {
                 NetworkCapabilities caps = cm.getNetworkCapabilities(n);
@@ -619,16 +658,45 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
                         || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     continue;
                 }
-                underlying = n;
-                break;
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    return n;
+                }
+                if (first == null) {
+                    first = n;
+                }
             }
-        } catch (Exception ignored) {
-            return;
-        }
-        try {
-            setUnderlyingNetworks(underlying == null ? null : new Network[] {underlying});
         } catch (Exception e) {
-            AppLog.add("setUnderlyingNetworks 실패: " + e);
+            return null;
+        }
+        return first;
+    }
+
+    private static boolean sameNetwork(Network a, Network b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    /** 로그용 회선 이름 — 실기기 로그만 보고 어느 회선을 잡았는지 확인할 수 있게. */
+    @SuppressWarnings("deprecation")
+    private String physicalLabel(Network n) {
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            NetworkCapabilities caps = cm == null ? null : cm.getNetworkCapabilities(n);
+            if (caps == null) {
+                return "회선";
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return "와이파이";
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                return "모바일 데이터";
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                return "이더넷";
+            }
+            return "회선";
+        } catch (Exception e) {
+            return "회선";
         }
     }
 
@@ -740,6 +808,9 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
                 // 가드: USB 터널이 VPN 을 쓰는 중이면 회선 변화가 절대 그 VPN 을 빼앗지 않는다.
                 if (running && mode == ROLE_CLIENT && !usbVpnSuspended) {
                     networkLabel = Networks.label(Networks.currentKind(UsbNetService.this));
+                    // 다만 와이파이/LTE 가 켜지고 꺼진 것은 VPN 의 underlying 에 바로 반영한다
+                    // (reapply 는 부르지 않는다 — VPN 을 빼앗지 않기 위한 가드).
+                    applyUnderlyingNetworks();
                     return;
                 }
                 reapply("회선 변화");
@@ -774,13 +845,13 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         vpnKind = VPN_USB;
         establishedFor = "";
         usbVpnSuspended = false;
-        // 이 VPN 은 USB 터널이 회선이다 — 물리 네트워크를 underlying 으로 물리지 않는다(빈 배열).
-        // 이 한 줄이 없으면 와이파이/모바일이 꺼진 상태에서 안드로이드가 인터넷 검증을 못 해
-        // 유튜브 등이 "연결되지 않음"으로 뜬다(v2.0.8 까지).
+        // 이 VPN 은 USB 터널로 트래픽을 내보낸다. 와이파이/모바일이 살아 있으면 그 회선을
+        // underlying 으로 알려 안드로이드가 VALIDATED(온라인) 상태를 유지하게 하고, 둘 다
+        // 꺼져 있으면 빈 배열(독자 회선)로 알려 USB 터널로 직접 검증을 돌게 한다(v2.0.10).
         applyUnderlyingNetworks();
         AppLog.add("USB 연결 확인 — VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1, "
                 + (Build.VERSION.SDK_INT >= 29 ? "무제한 회선" : "미터드 기본값")
-                + ", 물리 회선 미사용)");
+                + ", " + underlyingNote + ")");
         return vpn.getFd();
     }
 

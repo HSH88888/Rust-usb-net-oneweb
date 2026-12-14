@@ -155,12 +155,32 @@
   통과하지 못해 유튜브·크롬이 **"연결되지 않음"** 으로 떴습니다. 빈 배열은 "이 VPN 은 자기 회선을
   스스로 갖는다"는 뜻이라, 안드로이드가 **USB 터널을 통해 직접 `generate_204` 검증**을 돌려
   온라인(VALIDATED) 상태로 넘어갑니다. 이 처리는 `onUsbLinkReady()`(VPN 을 연 직후)와
-  `applyUnderlyingNetworks()` 양쪽에 들어갔습니다.
+  `applyUnderlyingNetworks()` 양쪽에 들어갔습니다(**v2.0.10** 에서 이 빈 배열은 물리 회선이 없을 때만
+  쓰고, 와이파이/LTE 가 살아 있으면 그 회선을 underlying 으로 알리도록 좁혔습니다).
 * **차단 VPN 은 그대로** — `vpnKind == VPN_BLOCK` 일 때는 예전처럼 실제 물리 회선을 `underlying` 으로
   유지합니다(차단은 회선 위에서 도는 VPN 이 맞습니다).
 * **무제한 회선 표시** — `establishUsbVpn()` 에 `if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);`.
   USB 로 넘겨받은 회선은 한도가 없는데, 이 표시가 없으면 유튜브·플레이스토어가 **데이터 절약/오프라인**
   회선으로 보고 저화질로 떨어뜨리거나 내려받기를 미룹니다.
+* **테스트** — 자바 쪽 수정이라 Rust 테스트는 그대로 **112개 통과**, `javac -Xlint:all -Werror` 경고 0.
+
+**v2.0.10** 은 그 빈 배열을 **물리 회선이 없을 때만** 쓰도록 좁혔습니다 — 와이파이/LTE 를 켜 둔 폰에서도
+USB 터널이 `VALIDATED`(온라인) 상태를 유지하게.
+
+* **물리 회선이 있으면 그것을 `underlying` 으로** — `applyUnderlyingNetworks()` 가 VPN 아닌 실제 회선
+  (`!TRANSPORT_VPN` + `NET_CAPABILITY_INTERNET`)을 다시 찾습니다. 여러 개면 **인터넷 검증을 이미 통과한
+  (VALIDATED) 회선**을 먼저 고릅니다. 찾으면 USB 터널에서도 `setUnderlyingNetworks(new Network[] {underlying})`
+  를 부르므로, 안드로이드가 이 VPN 을 *실제 회선 위에 얹힌* 것으로 보고 `VALIDATED` 를 유지합니다
+  (실제 트래픽은 여전히 `0.0.0.0/0` → USB 터널로 나갑니다. underlying 은 "밑에 회선이 있다"는 표시일 뿐입니다).
+  v2.0.9 의 빈 배열은 그 회선이 **없을 때만** 쓰여, USB 터널로 직접 `generate_204` 검증을 돌립니다.
+* **`VPN_BLOCK` 은 예전 그대로** — 회선이 없으면 `null`("시스템이 알아서"), 있으면 그 회선.
+* **회선 변화가 바로 반영됩니다** — USB 터널이 켜져 있는 동안 회선 콜백은 (VPN 을 빼앗지 않도록)
+  `reapply()` 를 부르지 않지만, 이제 `applyUnderlyingNetworks()` 는 부릅니다. 그래서 케이블을 꽂은 뒤
+  와이파이를 켜거나 끄면 underlying 이 따라 바뀝니다. 같은 회선으로 다시 알리는 일은
+  `lastAppliedKind`/`lastUnderlying` 로 걸러 VPN 설정이 흔들리지 않게 했습니다.
+* **로그** — underlying 이 바뀔 때만 `VPN 회선(underlying): 물리 회선 위(와이파이)` 처럼 한 줄 남습니다.
+  USB TUN 을 연 직후 줄도 `… 무제한 회선, 물리 회선 위(와이파이))` / `… 독자 회선(물리 회선 없음))` 로
+  갈립니다.
 * **테스트** — 자바 쪽 수정이라 Rust 테스트는 그대로 **112개 통과**, `javac -Xlint:all -Werror` 경고 0.
 
 ## 어떻게 동작하나
@@ -194,6 +214,8 @@
    **v2.0.8**: 받는 폰이 v2.0.8 이상이면 그 크레딧을 **2MB** 로 넓힙니다(구버전 상대는 256KB 그대로).
    **v2.0.9**: VPN 을 "물리 회선 위"가 아니라 **자기 USB 터널을 가진 회선**(underlying 빈 배열)으로
    알리고 무제한(`setMetered(false)`)으로 표시해, 안드로이드가 온라인으로 검증합니다.
+   **v2.0.10**: 물리 회선(와이파이/LTE)이 살아 있으면 그 회선을 underlying 으로 알리고(검증 통과 우선),
+   둘 다 꺼져 있을 때만 빈 배열로 알립니다.
 
 ### 2) 데이터 차단 (한앱 데이터 통합)
 
@@ -207,7 +229,7 @@
 
 | 상황 | VPN | 사유 |
 |---|---|---|
-| USB 인터넷 받기 중 | USB-C 터널 | USB 터널이 언제나 우선(회선 콜백도 이 VPN 을 건드리지 않음) |
+| USB 인터넷 받기 중 | USB-C 터널 | USB 터널이 언제나 우선(회선 콜백도 이 VPN 을 건드리지 않음). 물리 회선이 있으면 그 회선을 underlying 으로 알려 `VALIDATED` 유지 (v2.0.10) |
 | USB 인터넷 주기(서버) 중 | 없음(자동 해제) | `USB 인터넷 주는 중 — 차단은 USB 뒤로 미룹니다` (정지하면 다시 켜짐) |
 | 차단 켜짐 · 모바일 | 블랙홀 | 모바일 데이터 차단 / 한도 초과(허용 앱까지 전부 차단) |
 | 차단 켜짐 · 와이파이 | 없음(`와이파이에서는 멈추기` 켜짐) | 와이파이에서는 자동으로 풀고, 모바일로 돌아오면 다시 켬 · 스위치를 끄면 와이파이에서도 블랙홀 |
@@ -284,7 +306,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.9.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v2.0.10.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 
