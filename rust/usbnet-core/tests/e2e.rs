@@ -746,8 +746,10 @@ fn tcp_sink_server(bytes: usize) -> (u16, thread::JoinHandle<()>) {
 /// ACK(=크레딧)을 주면 다시 이어 받는다 — 서버가 버퍼를 넘치게 밀어 넣지 않는다.
 #[test]
 fn tcp_flow_control_stalls_without_app_ack_and_resumes() {
-    const TOTAL: usize = 1_000_000;
-    const INITIAL: usize = 256 * 1024;
+    // 크레딧(2MB)보다 큰 양을 보내야 실제로 크레딧이 바닥나 기다리는지 볼 수 있다.
+    const TOTAL: usize = 6 * 1024 * 1024;
+    /// 앱이 광고한 수신 창 — 창 확장(WS) 협상을 하지 않으므로 64KB 가 상한이다.
+    const APP_WINDOW: usize = 65_535;
     let (port, _srv) = tcp_sink_server(TOTAL);
     let h = Harness::new();
     let mut app = AppTcp::new(41_100, [127, 0, 0, 1], port);
@@ -759,7 +761,9 @@ fn tcp_flow_control_stalls_without_app_ack_and_resumes() {
     app.seq = app.seq.wrapping_add(1);
     h.send_packet(app.packet(tcpseg::ACK, &[]));
 
-    // 1) 앱이 ACK 을 보내지 않는 동안 — 초기 크레딧까지만 와야 한다.
+    // 1) 앱이 ACK 을 보내지 않는 동안 — 앱이 광고한 창(64KB)까지만 와야 한다.
+    //    창보다 앞서 밀어 넣은 세그먼트는 앱 커널이 버리고(재전송 없음) 그 흐름이 영영 멈추므로,
+    //    넘는 몫은 받는 폰이 받아 두었다가 앱의 ACK 마다 이어서 내보낸다.
     let mut got = 0usize;
     let mut last_end = app.ack;
     let quiet = Instant::now() + Duration::from_millis(1_200);
@@ -775,13 +779,13 @@ fn tcp_flow_control_stalls_without_app_ack_and_resumes() {
         }
     }
     assert!(
-        got >= 128 * 1024,
-        "초기 크레딧만큼은 와야 한다 (got {got}, log: {})",
+        got >= APP_WINDOW - 32 * 1024,
+        "앱 창만큼은 와야 한다 (got {got}, log: {})",
         h.log.joined()
     );
     assert!(
-        got <= INITIAL + 32 * 1024,
-        "ACK 없이는 256KB 를 넘어 오면 안 된다 (got {got})"
+        got <= APP_WINDOW,
+        "ACK 없이는 앱 창(64KB)을 넘어 오면 안 된다 (got {got})"
     );
 
     // 2) 받은 만큼 ACK — 크레딧이 돌아가 서버가 다시 보낸다.

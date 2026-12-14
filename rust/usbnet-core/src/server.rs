@@ -43,10 +43,33 @@ fn flow_control_for(stats: &Stats) -> bool {
     stats.peer_ver.load(Ordering::Relaxed) >= frame::FLOW_VER
 }
 
-/// 세션마다 처음 주는 크레딧 — 256KB.
+/// 세션 하나에 줄 처음 크레딧 — 받는 폰 앱 판에 따라 고른다.
 ///
-/// USB 한 번에 이만큼은 밀어 넣어도 받는 폰이 받아 둘 수 있는 양이다(초기 버스트가 느려지지 않게).
-pub const INITIAL_CREDIT: usize = 256 * 1024;
+/// v2.0.8 부터 받는 폰은 앱 창(최대 64KB)을 넘는 몫을 2MB 까지 받아 두었다가 창이 열릴 때
+/// 내보낸다. 그보다 오래된 받는 폰은 밀어 넣는 대로 TUN 에 써서 넘치는 세그먼트를 커널이
+/// 버리므로(그 폰은 재전송도 않는다) 예전 크레딧을 쓴다.
+fn credit_for(stats: &Stats) -> usize {
+    if stats.peer_app_ver.load(Ordering::Relaxed) >= WINDOWED_APP_VER {
+        INITIAL_CREDIT
+    } else {
+        LEGACY_CREDIT
+    }
+}
+
+/// 세션마다 처음 주는 크레딧 — 2MB(v2.0.8 에서 256KB 에서 늘렸다).
+///
+/// USB 한 번에 이만큼은 밀어 넣어도 받는 폰이 받아 둘 수 있는 양이다(받는 폰의 버퍼도 2MB).
+/// 이 통이 작으면 고지연·고속(30~50Mbps+) 회선에서 크레딧을 기다리며 자주 서게 된다.
+pub const INITIAL_CREDIT: usize = 2 * 1024 * 1024;
+
+/// v2.0.8 이전 받는 폰에 쓰는 크레딧 — 그 폰들은 받은 만큼 바로 TUN 에 썼다.
+///
+/// 앱 창(창 확장 협상이 없어 최대 64KB)을 넘는 세그먼트는 앱 커널이 버리므로, 크게 풀면
+/// 오히려 흐름이 멈춘다. 버전을 모르거나(v0) v2.0.8 보다 오래됐으면 이 값을 쓴다.
+const LEGACY_CREDIT: usize = 256 * 1024;
+
+/// 받는 폰 앱이 "앱 창을 넘는 몫을 받아 두는" 버전 — 이 판부터 2MB 크레딧을 쓴다.
+const WINDOWED_APP_VER: u32 = 2_00_08;
 
 /// 크레딧이 바닥났을 때 깨어나 중지·종료를 확인하는 간격.
 const CREDIT_WAIT_SLICE: Duration = Duration::from_millis(100);
@@ -61,6 +84,8 @@ struct Credit {
 struct Flow {
     credit: Mutex<Credit>,
     cv: Condvar,
+    /// 이 흐름에 돌려줄 수 있는 크레딧의 상한([`credit_for`] 가 고른다).
+    cap: usize,
 }
 
 impl Flow {
@@ -71,14 +96,15 @@ impl Flow {
                 closed: false,
             }),
             cv: Condvar::new(),
+            cap: initial,
         }
     }
 
     /// 받는 폰이 소비했다고 알린 바이트만큼 크레딧을 돌려준다.
     fn add(&self, n: usize) {
         if let Ok(mut c) = self.credit.lock() {
-            // 돌려줄 수 있는 최대치는 처음 크레딧이다 — 소비 보고는 보낸 양을 넘지 않는다.
-            c.avail = (c.avail + n).min(INITIAL_CREDIT);
+            // 돌려줄 수 있는 최대치는 그 흐름의 크레딧 상한이다 — 소비 보고는 보낸 양을 넘지 않는다.
+            c.avail = (c.avail + n).min(self.cap);
             self.cv.notify_all();
         }
     }
@@ -408,7 +434,7 @@ impl Server {
         let log = self.log.clone();
         let stats = self.stats.clone();
         let timeout = self.cfg.connect_timeout;
-        let flow = Arc::new(Flow::new(INITIAL_CREDIT));
+        let flow = Arc::new(Flow::new(credit_for(&stats)));
         let (tx, rx) = mpsc::channel::<TcpCmd>();
         self.insert(
             id,
@@ -661,15 +687,29 @@ mod tests {
     }
 
     #[test]
+    fn credit_is_only_widened_for_peers_that_can_buffer_it() {
+        let stats = Stats::new();
+        // 상대 앱 판을 모르거나(구버전) v2.0.8 미만이면 예전 크레딧을 쓴다.
+        assert_eq!(credit_for(&stats), LEGACY_CREDIT);
+        stats.peer_app_ver.store(2_00_07, Ordering::Relaxed);
+        assert_eq!(credit_for(&stats), LEGACY_CREDIT);
+        // v2.0.8 부터는 앱 창을 넘는 몫도 받아 두므로 2MB 로 넓힌다.
+        stats.peer_app_ver.store(WINDOWED_APP_VER, Ordering::Relaxed);
+        assert_eq!(credit_for(&stats), INITIAL_CREDIT);
+        assert_eq!(INITIAL_CREDIT, 2 * 1024 * 1024);
+    }
+
+    #[test]
     fn credit_blocks_when_exhausted_then_resumes_on_window() {
         let stats = Arc::new(Stats::new());
         let stop = AtomicBool::new(false);
         let flow = Flow::new(INITIAL_CREDIT);
-        assert_eq!(INITIAL_CREDIT, 256 * 1024);
+        assert_eq!(INITIAL_CREDIT, 2 * 1024 * 1024);
 
-        // 처음 크레딧만큼은 바로 나간다.
-        assert_eq!(flow.acquire(200 * 1024, &stop, &stats), Some(200 * 1024));
-        assert_eq!(flow.acquire(100 * 1024, &stop, &stats), Some(56 * 1024));
+        // 처음 크레딧만큼은 바로 나간다(2MB 중 1.5MB, 이어서 남은 512KB).
+        let half = INITIAL_CREDIT / 2;
+        assert_eq!(flow.acquire(half, &stop, &stats), Some(half));
+        assert_eq!(flow.acquire(INITIAL_CREDIT, &stop, &stats), Some(INITIAL_CREDIT - half));
         assert_eq!(stats.flow_stalls.load(Ordering::Relaxed), 0);
 
         // 바닥났으면 기다린다 — 다른 스레드가 창을 돌려줘야 깨어난다.

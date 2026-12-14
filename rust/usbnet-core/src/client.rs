@@ -51,6 +51,17 @@ impl ClientConfig {
 }
 
 const PENDING_LIMIT: usize = 128 * 1024;
+
+/// 앱 몫으로 미리 받아 둘 수 있는 최대 바이트 — 주는 폰이 앞서 보낼 수 있는 크레딧
+/// ([`crate::server::INITIAL_CREDIT`], 2MB)에 프레임 하나만큼 여유를 둔 값이다.
+///
+/// 이 스택은 창 확장(WS) 협상을 하지 않으므로 앱이 광고하는 창은 최대 64KB 다. 그보다 앞서
+/// 세그먼트를 밀어 넣으면 앱 커널이 그 세그먼트를 버리고(재전송이 없는 이 스택에서는 그 흐름이
+/// 영영 멈춘다), 그래서 2MB 크레딧을 그대로 쓸 수 있도록 넘치는 몫은 여기 받아 두었다가
+/// 앱의 ACK(창 갱신)마다 이어서 내보낸다. 크레딧은 앱이 ACK 한 만큼만 돌아가므로 이 버퍼는
+/// 크레딧보다 커질 수 없다 — 한도는 안전장치다.
+const TO_APP_LIMIT: usize = crate::server::INITIAL_CREDIT + 64 * 1024;
+
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const UDP_IDLE: Duration = Duration::from_secs(180);
 const CLOSE_LINGER: Duration = Duration::from_secs(5);
@@ -77,6 +88,15 @@ pub struct TcpFlow {
     snd_una: u32,
     /// 앱이 ACK 했지만 아직 서버에 크레딧으로 알리지 않은 바이트.
     acked: usize,
+    /// 앱이 마지막으로 광고한 수신 창(바이트). 창 확장 협상을 하지 않으므로 그대로 쓴다.
+    /// 이보다 앞서 내보내면 앱 커널이 버리므로, 남은 창만큼만 새 데이터를 내보낸다.
+    app_wnd: u32,
+    /// 앱 창이 닫혀 있어 아직 내보내지 못한 데이터(받은 순서 그대로).
+    to_app: VecDeque<Vec<u8>>,
+    to_app_bytes: usize,
+    /// 주는 폰이 FIN 을 보냈는데 앱 창이 닫혀 받아 둔 데이터가 남아 있는 상태.
+    /// 받아 둔 데이터를 다 내보낸 뒤에 FIN 을 보내야 앱이 데이터를 잃지 않는다.
+    fin_pending: bool,
     open_ok: bool,
     open_at: Instant,
     pending: VecDeque<Vec<u8>>,
@@ -99,6 +119,21 @@ impl TcpFlow {
     fn take_pending(&mut self) -> Vec<Vec<u8>> {
         self.pending_bytes = 0;
         self.pending.drain(..).collect()
+    }
+
+    /// 앱 몫으로 더 내보낼 수 있는 바이트 — 앱이 광고한 창에서 아직 ACK 받지 못한 바이트를 뺀 값.
+    fn to_app_room(&self) -> usize {
+        let outstanding = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        (self.app_wnd as usize).saturating_sub(outstanding)
+    }
+
+    /// 앱 창이 닫혀 바로 못 내보낸 데이터를 받아 둔다(한도 [`TO_APP_LIMIT`]).
+    fn to_app_push(&mut self, data: &[u8]) {
+        if data.is_empty() || self.to_app_bytes + data.len() > TO_APP_LIMIT {
+            return;
+        }
+        self.to_app_bytes += data.len();
+        self.to_app.push_back(data.to_vec());
     }
 
     fn view(&self) -> FlowView {
@@ -316,6 +351,16 @@ impl Client {
                 st.last_ping = now;
                 out_f.push(Frame::new(msg::PING, 0, &frame::ping_payload(crate::util::now_ms())));
             }
+            // 창 갱신 프레임이 늦게 와도 받아 둔 데이터가 갇히지 않도록 1초에 한 번은 내보낸다.
+            let mut ip_id = st.ip_id;
+            let ports: Vec<u16> = st.tcp.keys().copied().collect();
+            for port in ports {
+                if let Some(flow) = st.tcp.get_mut(&port) {
+                    emit_to_app(&self.cfg, &mut ip_id, flow, &mut out_p);
+                }
+            }
+            st.ip_id = ip_id;
+
             // 32KB 를 못 채운 자투리 크레딧도 1초마다 내보낸다 — 주는 폰이 마지막 몇 KB 때문에
             // 멈추는 일이 없도록(큰 덩어리는 ACK 경로에서 바로 내보낸다).
             report_windows(&mut st, &self.stats, 1, &mut out_f);
@@ -517,6 +562,11 @@ fn handle_tcp(
             open_at: Instant::now(),
             pending: VecDeque::new(),
             pending_bytes: 0,
+            // SYN 이 실어 온 앱의 수신 창 — 첫 ACK 부터는 ACK 마다 갱신된다.
+            app_wnd: seg.window as u32,
+            to_app: VecDeque::new(),
+            to_app_bytes: 0,
+            fin_pending: false,
             app_fin: false,
             remote_fin: false,
             closed_at: None,
@@ -560,12 +610,15 @@ fn handle_tcp(
     // 앱이 보낸 ACK — "이 순번까지 앱 소켓 버퍼에 들어갔다"는 뜻이므로 소비한 양으로 센다.
     // (받는 폰이 이만큼 크레딧을 돌려주면 주는 폰이 다시 보낸다 — 흐름 제어의 기준점)
     if seg.flags & tcpseg::ACK != 0 {
+        // 앱이 광고한 창을 기억한다 — 창이 열린 만큼 받아 둔 데이터를 이어서 내보낸다.
+        flow.app_wnd = seg.window as u32;
         let acked = seg.ack.wrapping_sub(flow.snd_una);
         let outstanding = flow.snd_nxt.wrapping_sub(flow.snd_una);
         if acked > 0 && acked <= outstanding {
             flow.snd_una = seg.ack;
             flow.acked = flow.acked.saturating_add(acked as usize);
         }
+        emit_to_app(cfg, &mut st.ip_id, &mut flow, out_p);
     }
 
     if seg.flags & tcpseg::RST != 0 {
@@ -674,6 +727,94 @@ fn handle_udp(
 
 // --- 흐름 제어 -----------------------------------------------------------
 
+/// 주는 폰이 보낸 TCP 데이터를 앱(TUN) 쪽으로 내보낸다.
+///
+/// 앱이 광고한 창 안에 들어가는 만큼만 곧바로 세그먼트로 만들고, 넘는 몫은 [`TcpFlow::to_app`]
+/// 에 받아 두었다가 앱의 ACK 마다 [`emit_to_app`] 이 이어서 내보낸다. 창보다 앞서 밀어 넣으면
+/// 앱 커널이 그 세그먼트를 버리고 이 스택은 재전송을 하지 않으므로, 그 흐름은 영영 멈춘다.
+fn deliver_to_app(
+    cfg: &ClientConfig,
+    ip_id: &mut u16,
+    flow: &mut TcpFlow,
+    data: &[u8],
+    out: &mut Vec<Vec<u8>>,
+) {
+    // 앞선 데이터가 밀려 있으면 순서를 지키기 위해 새 데이터도 뒤에 붙인다.
+    let room = if flow.to_app.is_empty() { flow.to_app_room() } else { 0 };
+    let direct = room.min(data.len());
+    if direct > 0 {
+        let view = flow.view();
+        let ack = flow.rcv_nxt;
+        let mut seq = flow.snd_nxt;
+        for part in data[..direct].chunks(cfg.mss()) {
+            emit_segment(ip_id, &view, seq, ack, tcpseg::ACK | tcpseg::PSH, part, out);
+            seq = seq.wrapping_add(part.len() as u32);
+        }
+        flow.snd_nxt = seq;
+    }
+    if direct < data.len() {
+        flow.to_app_push(&data[direct..]);
+    }
+    emit_to_app(cfg, ip_id, flow, out);
+}
+
+/// 앱 창이 열린 만큼 받아 둔 데이터를 세그먼트로 내보낸다(순서 그대로).
+///
+/// 다 내보낸 뒤에 미뤄 둔 FIN([`TcpFlow::fin_pending`])이 있으면 그때 FIN 을 보낸다.
+fn emit_to_app(cfg: &ClientConfig, ip_id: &mut u16, flow: &mut TcpFlow, out: &mut Vec<Vec<u8>>) {
+    loop {
+        let room = flow.to_app_room();
+        if room == 0 {
+            return;
+        }
+        let Some(front_len) = flow.to_app.front().map(|f| f.len()) else { break };
+        if front_len == 0 {
+            flow.to_app.pop_front();
+            continue;
+        }
+        let take = room.min(front_len);
+        // 내보내는 동안 `flow` 를 다시 빌리므로 조각을 먼저 떠 둔다(작은 조각만 생긴다).
+        let part_data = flow
+            .to_app
+            .front()
+            .map(|f| f[..take].to_vec())
+            .unwrap_or_default();
+        let view = flow.view();
+        let ack = flow.rcv_nxt;
+        let mut seq = flow.snd_nxt;
+        for part in part_data.chunks(cfg.mss()) {
+            emit_segment(ip_id, &view, seq, ack, tcpseg::ACK | tcpseg::PSH, part, out);
+            seq = seq.wrapping_add(part.len() as u32);
+        }
+        flow.snd_nxt = seq;
+        flow.to_app_bytes -= take;
+        if take == front_len {
+            flow.to_app.pop_front();
+        } else {
+            let rest = flow
+                .to_app
+                .front()
+                .map(|f| f[take..].to_vec())
+                .unwrap_or_default();
+            flow.to_app.pop_front();
+            flow.to_app.push_front(rest);
+        }
+    }
+    // 받아 둔 데이터를 다 내보냈다 — 미뤄 둔 FIN 이 있으면 이제 보낸다.
+    if flow.fin_pending {
+        let view = flow.view();
+        let seq = flow.snd_nxt;
+        let ack = flow.rcv_nxt;
+        emit_segment(ip_id, &view, seq, ack, tcpseg::FIN | tcpseg::ACK, &[], out);
+        flow.snd_nxt = seq.wrapping_add(1);
+        flow.remote_fin = true;
+        flow.fin_pending = false;
+        if flow.closed_at.is_none() {
+            flow.closed_at = Some(Instant::now());
+        }
+    }
+}
+
 /// 앱이 ACK 한 바이트가 `min_bytes` 이상 모인 흐름마다 `TCP_WINDOW` 로 크레딧을 돌려준다.
 ///
 /// 프로토콜 3 미만(구버전 주는 폰)에게는 보내지 않는다 — 그쪽은 이 프레임을 모른다.
@@ -758,32 +899,35 @@ fn handle_frame(
         }
         msg::TCP_DATA => {
             let Some(&port) = st.tcp_session.get(&f.session) else { return };
-            let Some(flow) = st.tcp.get(&port) else { return };
-            let view = flow.view();
-            let mut seq = flow.snd_nxt;
-            let ack = flow.rcv_nxt;
-            for part in f.payload.chunks(cfg.mss()) {
-                emit_segment(&mut st.ip_id, &view, seq, ack, tcpseg::ACK | tcpseg::PSH, part, out_p);
-                seq = seq.wrapping_add(part.len() as u32);
-            }
+            // `MutexGuard` 를 거친 두 필드를 동시에 빌리지 않으려고 ip_id 는 잠시 떠 둔다.
+            let mut ip_id = st.ip_id;
             if let Some(flow) = st.tcp.get_mut(&port) {
-                flow.snd_nxt = seq;
+                deliver_to_app(cfg, &mut ip_id, flow, &f.payload, out_p);
             }
+            st.ip_id = ip_id;
         }
         msg::TCP_CLOSE => {
             let reason = f.payload.first().copied().unwrap_or(frame::CLOSE_FIN);
             let Some(&port) = st.tcp_session.get(&f.session) else { return };
-            let Some(flow) = st.tcp.get(&port) else { return };
+            let Some(mut flow) = st.tcp.remove(&port) else { return };
             let view = flow.view();
             let seq = flow.snd_nxt;
             let ack = flow.rcv_nxt;
             if reason == frame::CLOSE_RST || reason == frame::CLOSE_ERROR {
                 emit_segment(&mut st.ip_id, &view, seq, ack, tcpseg::RST | tcpseg::ACK, &[], out_p);
-                st.tcp.remove(&port);
                 st.tcp_session.remove(&f.session);
-            } else if !flow.remote_fin {
-                emit_segment(&mut st.ip_id, &view, seq, ack, tcpseg::FIN | tcpseg::ACK, &[], out_p);
-                if let Some(flow) = st.tcp.get_mut(&port) {
+                return;
+            }
+            if !flow.remote_fin && !flow.fin_pending {
+                if flow.to_app_bytes > 0 {
+                    // 앱 창이 닫혀 아직 못 내보낸 데이터가 있다 — FIN 은 그 데이터 뒤에 보낸다
+                    // (FIN 을 먼저 보내면 앱이 그 데이터를 받지 못한 채 연결이 끝난다).
+                    flow.fin_pending = true;
+                    let mut ip_id = st.ip_id;
+                    emit_to_app(cfg, &mut ip_id, &mut flow, out_p);
+                    st.ip_id = ip_id;
+                } else {
+                    emit_segment(&mut st.ip_id, &view, seq, ack, tcpseg::FIN | tcpseg::ACK, &[], out_p);
                     flow.snd_nxt = seq.wrapping_add(1);
                     flow.remote_fin = true;
                     if flow.closed_at.is_none() {
@@ -791,6 +935,7 @@ fn handle_frame(
                     }
                 }
             }
+            st.tcp.insert(port, flow);
         }
         msg::UDP_DGRAM => {
             let Some(flow) = st.udp.get(&f.session) else { return };
@@ -863,5 +1008,172 @@ fn handle_frame(
             }
         }
         _ => {}
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_flow(app_wnd: u32) -> TcpFlow {
+        TcpFlow {
+            session: 1,
+            local: crate::TUN_IP,
+            local_port: 40000,
+            remote: [93, 184, 216, 34],
+            remote_port: 443,
+            rcv_nxt: 1000,
+            snd_nxt: 5000,
+            snd_una: 5000,
+            acked: 0,
+            app_wnd,
+            to_app: VecDeque::new(),
+            to_app_bytes: 0,
+            fin_pending: false,
+            open_ok: true,
+            open_at: Instant::now(),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            app_fin: false,
+            remote_fin: false,
+            closed_at: None,
+            last: Instant::now(),
+        }
+    }
+
+    /// 내보낸 패킷의 (순번, 페이로드 길이) 목록 — TUN 으로 나간 TCP 세그먼트만.
+    fn segments(out: &[Vec<u8>]) -> Vec<(u32, usize)> {
+        out.iter()
+            .filter_map(|p| {
+                let ip = crate::ipv4::parse(p)?;
+                let seg = crate::tcpseg::parse(ip.payload)?;
+                Some((seg.seq, seg.payload.len()))
+            })
+            .collect()
+    }
+
+    fn payload_bytes(out: &[Vec<u8>]) -> usize {
+        segments(out).iter().map(|(_, n)| n).sum()
+    }
+
+    #[test]
+    fn flow_window_is_two_megabytes_and_the_app_buffer_keeps_up() {
+        // 주는 폰의 크레딧(2MB)을 받는 폰이 그대로 받아 둘 수 있어야 흐름 제어가 성립한다.
+        assert_eq!(crate::server::INITIAL_CREDIT, 2 * 1024 * 1024);
+        assert!(TO_APP_LIMIT >= crate::server::INITIAL_CREDIT);
+    }
+
+    #[test]
+    fn data_within_the_app_window_goes_out_at_once() {
+        let cfg = ClientConfig::default();
+        let mut flow = test_flow(65535);
+        let mut ip_id = 1u16;
+        let mut out = Vec::new();
+        let data = vec![0x41u8; 32 * 1024];
+
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &data, &mut out);
+
+        assert_eq!(payload_bytes(&out), data.len(), "창 안이면 그대로 내보낸다");
+        assert_eq!(flow.to_app_bytes, 0, "받아 둘 것이 없다");
+        assert_eq!(flow.snd_nxt, 5000 + data.len() as u32, "순번이 보낸 만큼 늘어난다");
+        // 세그먼트는 MSS 단위로 나뉘고 순번이 이어진다.
+        let segs = segments(&out);
+        assert!(segs.len() >= 2);
+        let mut expect = 5000u32;
+        for (seq, len) in segs {
+            assert_eq!(seq, expect, "세그먼트 순번이 끊기면 앱이 버린다");
+            expect = expect.wrapping_add(len as u32);
+        }
+    }
+
+    #[test]
+    fn data_beyond_the_app_window_waits_then_flushes_on_ack() {
+        let cfg = ClientConfig::default();
+        // 앱 창 64KB 에 96KB 를 밀어 넣는다 — 64KB 만 나가고 32KB 는 받아 둔다.
+        let mut flow = test_flow(64 * 1024);
+        let mut ip_id = 1u16;
+        let mut out = Vec::new();
+        let data = vec![0x42u8; 96 * 1024];
+
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &data, &mut out);
+        assert_eq!(payload_bytes(&out), 64 * 1024, "창을 넘겨 내보내지 않는다");
+        assert_eq!(flow.to_app_bytes, 32 * 1024);
+
+        // 앱이 64KB 를 ACK 하고 창을 다시 64KB 로 열었다.
+        flow.snd_una = flow.snd_una.wrapping_add(64 * 1024);
+        flow.app_wnd = 64 * 1024;
+        let mut out2 = Vec::new();
+        emit_to_app(&cfg, &mut ip_id, &mut flow, &mut out2);
+        assert_eq!(payload_bytes(&out2), 32 * 1024, "창이 열린 만큼 이어서 내보낸다");
+        assert_eq!(flow.to_app_bytes, 0, "받아 둔 것이 비었다");
+        assert_eq!(
+            segments(&out2)[0].0,
+            5000 + 64 * 1024,
+            "이어 보낼 순번이 맞아야 한다"
+        );
+        assert_eq!(flow.snd_nxt, 5000 + 96 * 1024);
+    }
+
+    #[test]
+    fn a_closed_app_window_buffers_and_never_overflows_the_credit() {
+        let cfg = ClientConfig::default();
+        let mut flow = test_flow(0);
+        let mut ip_id = 1u16;
+        let mut out = Vec::new();
+
+        // 창이 0 이면 아무것도 내보내지 않고 받아만 둔다.
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &vec![7u8; 32 * 1024], &mut out);
+        assert!(out.is_empty());
+        assert_eq!(flow.to_app_bytes, 32 * 1024);
+
+        // 크레딧(2MB)을 다 채우고 한 프레임 더 와도 한도를 넘지 않는다.
+        flow.to_app_push(&vec![8u8; crate::server::INITIAL_CREDIT]);
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &[9u8; 32 * 1024], &mut out);
+        assert_eq!(flow.to_app_bytes, TO_APP_LIMIT, "한도까지만 받아 둔다");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn deferred_fin_waits_until_buffered_data_is_delivered() {
+        let cfg = ClientConfig::default();
+        let mut flow = test_flow(0);
+        let mut ip_id = 1u16;
+        let mut out = Vec::new();
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &[5u8; 8 * 1024], &mut out);
+        assert!(out.is_empty());
+
+        // 주는 폰이 FIN 을 보냈다 — 하지만 받아 둔 데이터가 남아 있으면 FIN 은 미룬다.
+        flow.fin_pending = true;
+        emit_to_app(&cfg, &mut ip_id, &mut flow, &mut out);
+        assert!(out.is_empty(), "받아 둔 데이터보다 FIN 이 먼저 나가면 앱이 데이터를 잃는다");
+        assert!(!flow.remote_fin);
+
+        // 앱이 창을 열면 데이터가 모두 나가고 그 **뒤에** FIN 이 나간다.
+        flow.app_wnd = 65_535;
+        emit_to_app(&cfg, &mut ip_id, &mut flow, &mut out);
+        assert_eq!(payload_bytes(&out), 8 * 1024);
+        let last = out.last().expect("마지막 패킷");
+        let ip = crate::ipv4::parse(last).expect("ipv4");
+        let seg = crate::tcpseg::parse(ip.payload).expect("tcp");
+        assert!(seg.flags & tcpseg::FIN != 0, "데이터 뒤에 FIN");
+        assert!(seg.payload.is_empty());
+        assert!(flow.remote_fin && !flow.fin_pending);
+        assert_eq!(flow.to_app_bytes, 0);
+    }
+
+    #[test]
+    fn window_reopening_flushes_buffered_data_in_order() {
+        let cfg = ClientConfig::default();
+        let mut flow = test_flow(0);
+        let mut ip_id = 1u16;
+        let mut out = Vec::new();
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &[1u8; 10 * 1024], &mut out);
+        deliver_to_app(&cfg, &mut ip_id, &mut flow, &[2u8; 10 * 1024], &mut out);
+        assert_eq!(flow.to_app_bytes, 20 * 1024);
+
+        flow.app_wnd = 65535;
+        emit_to_app(&cfg, &mut ip_id, &mut flow, &mut out);
+        assert_eq!(payload_bytes(&out), 20 * 1024, "두 덩이 모두 나간다");
+        assert_eq!(flow.to_app_bytes, 0);
+        assert_eq!(flow.snd_nxt, 5000 + 20 * 1024);
     }
 }
