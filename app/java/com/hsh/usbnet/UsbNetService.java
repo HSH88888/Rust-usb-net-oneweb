@@ -8,6 +8,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.hardware.usb.UsbManager;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.VpnService;
@@ -18,6 +20,9 @@ import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
 
 import java.io.File;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.util.Collections;
 import java.util.List;
 
@@ -31,9 +36,13 @@ import java.util.List;
  *   <li><b>USB 인터넷 받기(클라이언트)</b>: VPN 은 USB-C 터널(`0.0.0.0/0` → Rust 코어).
  *       이때 회선 변화 콜백은 절대 이 VPN 을 건드리지 않는다(가드).
  *       **VPN 은 USB 핸드셰이크가 끝난 뒤에만 연다** — 버튼을 누르고 케이블을 기다리는
- *       동안에는 이 폰의 와이파이/LTE 가 그대로 동작한다(v2.0.5).</li>
+ *       동안에는 이 폰의 와이파이/LTE 가 그대로 동작한다(v2.0.5).
+ *       폰에 IPv6 주소가 있으면 `::/0` 도 TUN 안으로 들여 IPv6 소량 누수를 막는다(v2.0.11 —
+ *       코어는 IPv4 만 중계하므로 그 패킷은 TUN 안에서 버려진다).</li>
  *   <li><b>데이터 차단</b>: VPN 은 블랙홀. 허용 앱은 `addDisallowedApplication` 으로 VPN 밖에서
- *       통신하고, 나머지 앱의 패킷은 TUN 으로 들어와 Rust 드레인이 그대로 버린다.</li>
+ *       통신하고, 나머지 앱의 패킷은 TUN 으로 들어와 Rust 드레인이 그대로 버린다.
+ *       다시 구성할 때는 **새 인터페이스를 먼저 열고** 이전 서술자를 나중에 닫는다(v2.0.11 —
+ *       닫았다 여는 순서에서 생기던 누수 틈을 없앴다).</li>
  *   <li><b>USB 인터넷 주기(서버)</b>: 주는 폰은 VPN 을 쓰지 않는다(중계는 `std::net`). 차단
  *       VPN 이 켜져 있으면(특히 한도 초과) USB 공유에 간섭하므로 주는 동안은 내리고,
  *       주기를 멈추면 `reapply` 가 스스로 다시 켠다.</li>
@@ -67,6 +76,16 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
 
     private static final String CHANNEL = "usbnet";
     private static final int NOTIF_ID = 4661;
+
+    /**
+     * USB 터널 VPN 안에서 IPv6 를 받아 두는(그리고 버리는) 주소.
+     *
+     * <p>USB 터널 코어는 IPv4 만 중계한다. 그런데 VPN 에 IPv6 주소·기본 경로를 넣지 않으면
+     * IPv6 를 쓰는 앱·시스템의 작은 패킷이 VPN 밖(와이파이/LTE)으로 새어 나가 모바일 데이터를
+     * 조금씩 먹는다. `::/0` 을 TUN 으로 끌어오면 그 패킷은 TUN 에서 읽혀 그대로 버려진다 —
+     * 새는 것보다 IPv6 가 안 되는 편이 낫다(사용자가 원한 "누수 차단").</p>
+     */
+    private static final String V6_SINK_ADDRESS = "fd00:10::2";
 
     /** 한도 확인 주기. */
     private static final long CAP_TICK_MS = 20_000L;
@@ -108,6 +127,8 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     private int role = ROLE_SERVER;
     /** USB VPN 을 잠시 내려 차단 VPN 이 대신하고 있는가. */
     private boolean usbVpnSuspended = false;
+    /** USB VPN 에 IPv6 검은구멍 주소·경로를 넣었는가(로그 표시용). */
+    private boolean usbVpnV6 = false;
 
     private Handler main;
     private ConnectivityManager.NetworkCallback netCallback;
@@ -329,6 +350,19 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             b.addDnsServer("1.1.1.1");
             b.addRoute("0.0.0.0", 0);
             b.setMtu(1500);
+            // IPv6 소량 누수 차단 — 폰이 IPv6 주소를 가졌으면 `::/0` 도 TUN 안으로 들인다.
+            // 여기서 실패한 기기는 IPv4 만으로 그대로 연다(터널은 IPv4 로 동작한다).
+            usbVpnV6 = false;
+            if (ipv6Upstream()) {
+                try {
+                    b.addAddress(V6_SINK_ADDRESS, 128);
+                    b.addRoute("::", 0);
+                    usbVpnV6 = true;
+                } catch (Exception e) {
+                    AppLog.add("IPv6 블랙홀 주소·경로를 넣지 못했습니다 — IPv4 만으로 엽니다: " + e);
+                    usbVpnV6 = false;
+                }
+            }
             b.setBlocking(false);
             if (Build.VERSION.SDK_INT >= 29) {
                 // **무제한(unmetered) 회선**으로 알린다. 이 표시가 없으면 안드로이드·유튜브·플레이스토어가
@@ -346,6 +380,65 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             AppLog.add("VPN 설정 실패: " + e);
             return null;
         }
+    }
+
+    /**
+     * 이 폰이 **지금 인터넷으로 내보낼 수 있는 IPv6 주소**를 가졌는가.
+     *
+     * <p>우리 VPN 이 아닌 실제 회선(와이파이·모바일)의 링크 주소를 먼저 보고, 못 찾으면
+     * 네트워크 인터페이스를 직접 본다. 링크 로컬(`fe80::`)만 있는 경우는 인터넷으로 나가는
+     * IPv6 가 아니므로 "없음"으로 본다 — 그런 기기에 경로를 넣어 봐야 새지 않는다.</p>
+     */
+    @SuppressWarnings("deprecation")
+    private boolean ipv6Upstream() {
+        ConnectivityManager cm =
+                (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            try {
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                    if (caps == null
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                            || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue;
+                    }
+                    LinkProperties lp = cm.getLinkProperties(n);
+                    if (lp == null) {
+                        continue;
+                    }
+                    for (LinkAddress la : lp.getLinkAddresses()) {
+                        if (isGlobalV6(la.getAddress())) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // 권한·플랫폼 차이 — 아래 인터페이스 확인으로 넘어간다.
+            }
+        }
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp()) {
+                    continue;
+                }
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (isGlobalV6(a)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 인터페이스를 볼 수 없으면 IPv6 없음으로 본다(IPv4 만 연다).
+        }
+        return false;
+    }
+
+    private static boolean isGlobalV6(InetAddress a) {
+        return a instanceof Inet6Address
+                && !a.isLoopbackAddress()
+                && !a.isLinkLocalAddress()
+                && !a.isAnyLocalAddress()
+                && !a.isMulticastAddress();
     }
 
     /** USB 터널을 멈춘다. VPN 이 USB 것이면 함께 닫는다(차단 VPN 은 reapply 가 정한다). */
@@ -489,7 +582,9 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             applyUnderlyingNetworks();
             return true;
         }
-        closeVpn("차단 재구성");
+        // **이전 VPN 을 먼저 닫지 않는다.** 새 Builder 로 새 인터페이스를 먼저 세우면 안드로이드가
+        // 기존 인터페이스를 원자적으로 교체하므로, 둘 사이에 트래픽이 VPN 밖으로 새는 틈이 없다.
+        // (예전에는 closeVpn() → establish() 순서라 그 사이 0.1초 남짓 패킷이 원래 회선으로 나갔다.)
         Builder b = new Builder();
         b.setSession("RustUsbNet 데이터 차단");
         b.setMtu(1500);
@@ -538,12 +633,18 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
             AppLog.add("차단 VPN 을 열지 못했습니다 — 다른 VPN 앱이 켜져 있으면 끄고 다시 시도하세요");
             return false;
         }
+
+        // 이 시점부터 새 인터페이스가 트래픽을 가져간다 — 이전 서술자는 안드로이드가 이미 대체했다.
+        ParcelFileDescriptor prev = vpn;
+        int prevKind = vpnKind;
         vpn = fd;
         vpnKind = VPN_BLOCK;
         establishedFor = key;
 
         int rc;
         try {
+            // Native 가 이전 드레인을 멈추고(최대 200ms) 새 fd 로 시작한다. 그 사이 패킷은
+            // TUN 대기줄에 쌓이다 가득 차면 커널이 버리므로 밖으로 새지 않는다.
             rc = Native.startBlackhole(fd.getFd());
         } catch (Throwable t) {
             AppLog.add("차단 엔진(.so)을 불러오지 못했습니다: " + t);
@@ -552,7 +653,16 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         if (rc != 0) {
             AppLog.add("차단 엔진 시작 실패 (code " + rc + ")");
             closeVpn("엔진 실패");
+            closeFd(prev);
             return false;
+        }
+        closeFd(prev);
+        if (prevKind != VPN_BLOCK) {
+            // 다른 종류(USB 터널 등)에서 넘어왔거나 처음 연 경우 — underlying 을 다시 계산한다.
+            lastAppliedKind = -1;
+            lastUnderlying = null;
+        } else {
+            AppLog.add("차단 VPN 재구성 — 새 인터페이스를 먼저 열어 틈 없이 교체");
         }
         applyUnderlyingNetworks();
         guardActive = true;
@@ -574,13 +684,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         } catch (Throwable ignored) {
             // 네이티브가 없어도 그냥 닫는다.
         }
-        if (vpn != null) {
-            try {
-                vpn.close();
-            } catch (Exception ignored) {
-                // 이미 닫혔다.
-            }
-        }
+        closeFd(vpn);
         vpn = null;
         vpnKind = VPN_NONE;
         establishedFor = "";
@@ -590,6 +694,18 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         lastUnderlying = null;
         if (why != null) {
             AppLog.add("VPN 닫기: " + why);
+        }
+    }
+
+    /** 서술자만 조용히 닫는다(엔진은 건드리지 않는다) — 새 인터페이스로 교체된 이전 서술자 정리. */
+    private static void closeFd(ParcelFileDescriptor fd) {
+        if (fd == null) {
+            return;
+        }
+        try {
+            fd.close();
+        } catch (Exception ignored) {
+            // 이미 닫혔다(새 인터페이스로 바뀌면 이전 서술자는 무효가 된다).
         }
     }
 
@@ -851,6 +967,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         applyUnderlyingNetworks();
         AppLog.add("USB 연결 확인 — VPN TUN 열림 (10.66.0.2/24, DNS 8.8.8.8·1.1.1.1, "
                 + (Build.VERSION.SDK_INT >= 29 ? "무제한 회선" : "미터드 기본값")
+                + ", " + (usbVpnV6 ? "IPv6 블랙홀" : "IPv6 경로 없음")
                 + ", " + underlyingNote + ")");
         return vpn.getFd();
     }

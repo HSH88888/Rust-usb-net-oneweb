@@ -39,7 +39,15 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -65,6 +73,19 @@ public class MainActivity extends Activity {
     private static final String RELEASES_PAGE =
             "https://github.com/HSH88888/Rust-usb-net-oneweb/releases";
 
+    /**
+     * 새 버전 목록(여러 앱이 한 파일에 있다). `[업데이트]` 가 여기서 {@link #UPDATE_ID} 항목을 읽는다.
+     *
+     * <p>저장소가 공개라 인증 없이 `raw.githubusercontent.com` 에서 받는다. 같은 목록을 쓰는
+     * MDIR·MyTape 등과 형식이 같다 — `apps[]` 에서 `id` 로 찾고 `version_code` 를 비교한다.</p>
+     */
+    private static final String UPDATE_URL =
+            "https://raw.githubusercontent.com/HSH88888/update-list/main/versions.json";
+    /** 확인에 실패했을 때 대신 열어 줄 사람이 보는 목록 페이지. */
+    private static final String UPDATE_LIST_PAGE = "https://github.com/HSH88888/update-list";
+    /** `versions.json` 의 `apps[]` 에서 이 앱을 가리키는 id. */
+    private static final String UPDATE_ID = "rustusbnet";
+
     private static final int TAB_USB = 0;
     private static final int TAB_BLOCK = 1;
 
@@ -81,6 +102,9 @@ public class MainActivity extends Activity {
     private static final int BG = 0xFF0B0F14;
     private static final int CARD = 0xFF141C24;
     private static final int LINE = 0xFF223040;
+    /** `[업데이트]` 버튼 바탕·테두리 — 배지보다 한 톤 밝게 해 눌러도 되는 것임을 보인다. */
+    private static final int BADGE = 0xFF16283C;
+    private static final int BLUE_LINE = 0xFF2C4A6B;
     private static final int TEXT = 0xFFE6F0F6;
     private static final int DIM = 0xFF8FA3B0;
     private static final int GREEN = 0xFF4ADE80;
@@ -103,6 +127,10 @@ public class MainActivity extends Activity {
     private TextView connValue;
     private TextView rttValue;
     private TextView apkValue;
+    /** 제목줄의 `[업데이트]` — 누르면 새 버전을 확인한다. */
+    private TextView updateButton;
+    /** 업데이트 확인이 도는 중인가(두 번 눌러 요청이 겹치지 않게). */
+    private boolean updateChecking = false;
     private TextView statusPill;
     private TextView usbNote;
     private TextView orderStep1;
@@ -317,7 +345,9 @@ public class MainActivity extends Activity {
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = textView("RustUsbNet", 24, TEXT, true);
-        titleRow.addView(title);
+        // 제목은 남는 폭을 모두 차지한다 — 글꼴을 크게 키워도 배지·버튼이 화면 밖으로 밀리지 않는다.
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView versionBadge = textView(versionLabel(), 11, DIM, true);
         versionBadge.setPadding(dp(7), dp(3), dp(7), dp(3));
         versionBadge.setBackground(roundRect(CARD, dp(20), LINE));
@@ -325,6 +355,21 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         badgeLp.setMargins(dp(8), dp(2), 0, 0);
         titleRow.addView(versionBadge, badgeLp);
+
+        // 버전 배지 옆의 `[업데이트]` — update-list 의 versions.json 을 읽어 새 판을 알려 준다.
+        updateButton = textView("업데이트", 11, BLUE, true);
+        updateButton.setPadding(dp(9), dp(3), dp(9), dp(3));
+        updateButton.setBackground(roundRect(BADGE, dp(20), BLUE_LINE));
+        LinearLayout.LayoutParams updLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        updLp.setMargins(dp(6), dp(2), 0, 0);
+        updateButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkOnlineUpdate();
+            }
+        });
+        titleRow.addView(updateButton, updLp);
         root.addView(titleRow);
 
         TextView sub = textView("USB-C 인터넷 공유 + 고른 앱만 모바일 데이터", 12, DIM, false);
@@ -2146,6 +2191,266 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(l, t, r, b);
         return lp;
+    }
+
+    // --- 새 버전 확인(update-list) -----------------------------------------
+
+    /**
+     * `[업데이트]` — 새 판이 있는지 확인한다.
+     *
+     * <p>메인 스레드에서는 네트워크를 만지지 않는다. {@link #io} 로 넘겨
+     * `versions.json` 을 받고, 대화상자는 **반드시 `runOnUiThread(...)` 로** 띄운다.
+     * 안드로이드는 백그라운드 스레드에서 화면을 건드리면 예외로 죽는다.</p>
+     */
+    private void checkOnlineUpdate() {
+        if (updateChecking) {
+            Toast.makeText(this, "이미 확인 중입니다", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        updateChecking = true;
+        if (updateButton != null) {
+            updateButton.setText("확인 중…");
+            updateButton.setTextColor(DIM);
+            updateButton.setEnabled(false);
+        }
+        AppLog.add("업데이트 확인 — " + UPDATE_URL + " (" + UPDATE_ID + ")");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                UpdateInfo info = null;
+                String error = null;
+                try {
+                    info = parseUpdate(fetchText(UPDATE_URL));
+                } catch (Exception e) {
+                    error = updateErrorText(e);
+                }
+                final UpdateInfo got = info;
+                final String bad = error;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishUpdateCheck(got, bad);
+                    }
+                });
+            }
+        });
+    }
+
+    /** 확인이 끝난 뒤 — 버튼을 되돌리고 결과를 대화상자로 보여 준다(UI 스레드). */
+    private void finishUpdateCheck(UpdateInfo info, String error) {
+        updateChecking = false;
+        if (updateButton != null) {
+            updateButton.setText("업데이트");
+            updateButton.setTextColor(BLUE);
+            updateButton.setEnabled(true);
+        }
+        if (isFinishing()) {
+            return;
+        }
+        String current = versionLabel();
+        if (info == null) {
+            AppLog.add("업데이트 확인 실패 — " + error);
+            new AlertDialog.Builder(this)
+                    .setTitle("업데이트를 확인하지 못했습니다")
+                    .setMessage(error + "\n\n" + UPDATE_URL
+                            + "\n\n목록 페이지를 열어 새 판이 있는지 직접 볼 수 있습니다.")
+                    .setPositiveButton("업데이트 목록 열기",
+                            new android.content.DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface d, int which) {
+                                    openLink(UPDATE_LIST_PAGE, "업데이트 목록");
+                                }
+                            })
+                    .setNegativeButton("닫기", null)
+                    .show();
+            return;
+        }
+
+        int installed = installedVersionCode();
+        boolean newer = installed > 0
+                ? info.code > installed
+                : compareVersion(info.version, current) > 0;
+        if (!newer) {
+            AppLog.add("업데이트 확인 — 최신 버전입니다 (" + current + ", version_code "
+                    + installed + ")");
+            new AlertDialog.Builder(this)
+                    .setTitle("업데이트 확인")
+                    .setMessage("최신 버전입니다 (" + current + ")")
+                    .setPositiveButton("닫기", null)
+                    .show();
+            return;
+        }
+
+        String apkUrl = info.apkUrl == null ? "" : info.apkUrl.trim();
+        final String target = apkUrl.isEmpty() ? UPDATE_LIST_PAGE : apkUrl;
+        StringBuilder msg = new StringBuilder();
+        msg.append("지금 ").append(current).append(" → 최신 v").append(textOr(info.version, "?"));
+        if (info.size > 0) {
+            msg.append("\nAPK ").append(size(info.size));
+        }
+        if (info.code > 0) {
+            msg.append(" · version_code ").append(info.code);
+        }
+        if (info.notes != null && info.notes.trim().length() > 0) {
+            msg.append("\n\n· ").append(info.notes.trim());
+        }
+        msg.append("\n\n[APK 받기] 로 브라우저에서 내려받아 그대로 덮어 설치하세요"
+                + "(같은 키로 서명되어 기존 앱과 데이터가 유지됩니다).");
+        AppLog.add("새 버전 있음 — " + current + " → v" + info.version + " (" + target + ")");
+        new AlertDialog.Builder(this)
+                .setTitle("새 버전 v" + textOr(info.version, "?"))
+                .setMessage(msg.toString())
+                .setPositiveButton("APK 받기", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        openLink(target, "APK 받기");
+                    }
+                })
+                .setNegativeButton("닫기", null)
+                .show();
+    }
+
+    /** `versions.json` 본문에서 이 앱 항목을 찾는다. 없거나 형식이 틀리면 예외. */
+    private static UpdateInfo parseUpdate(String body) throws Exception {
+        if (body == null || body.trim().isEmpty()) {
+            throw new IllegalStateException("서버가 빈 응답을 보냈습니다");
+        }
+        JSONObject root = new JSONObject(body);
+        JSONArray apps = root.optJSONArray("apps");
+        if (apps == null) {
+            throw new IllegalStateException("versions.json 에 apps 목록이 없습니다");
+        }
+        for (int i = 0; i < apps.length(); i++) {
+            JSONObject a = apps.optJSONObject(i);
+            if (a == null || !UPDATE_ID.equals(a.optString("id"))) {
+                continue;
+            }
+            UpdateInfo u = new UpdateInfo();
+            u.version = a.optString("latest_version");
+            u.code = a.optInt("version_code", 0);
+            u.apkUrl = a.optString("apk_url");
+            u.notes = a.optString("notes");
+            u.size = a.optLong("apk_size", 0);
+            return u;
+        }
+        throw new IllegalStateException("versions.json 에 \"" + UPDATE_ID + "\" 항목이 없습니다");
+    }
+
+    /** `versions.json` 을 그대로 받아 온다(20KB 남짓, 8초 제한). */
+    private static String fetchText(String url) throws Exception {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(8000);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "RustUsbNet-Android");
+            c.setRequestProperty("Cache-Control", "no-cache");
+            int code = c.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IllegalStateException("HTTP " + code);
+            }
+            InputStream in = c.getInputStream();
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream(20 * 1024);
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+            } finally {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                    // 이미 닫혔다.
+                }
+            }
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    /** 확인 실패 사유를 사람이 읽는 한 줄로. */
+    private static String updateErrorText(Exception e) {
+        String name = e.getClass().getSimpleName();
+        if (name.contains("UnknownHost")) {
+            return "인터넷에 연결하지 못했습니다(주소를 찾을 수 없음)";
+        }
+        if (name.contains("Timeout")) {
+            return "서버 응답이 없습니다(시간 초과)";
+        }
+        if (name.contains("SSL") || name.contains("Cert")) {
+            return "보안 연결을 맺지 못했습니다: " + e.getMessage();
+        }
+        String m = e.getMessage();
+        return m == null || m.isEmpty() ? name : m;
+    }
+
+    /** 브라우저로 링크를 연다(실패하면 앱 로그에 남긴다). */
+    private void openLink(String url, String what) {
+        if (url == null || url.isEmpty()) {
+            Toast.makeText(this, "열 주소가 없습니다", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            AppLog.add(what + " — " + url);
+        } catch (Exception e) {
+            AppLog.add(what + " 를 열지 못했습니다: " + e);
+            Toast.makeText(this, "브라우저를 열지 못했습니다", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 지금 깔려 있는 앱의 `versionCode`(0 = 읽지 못함). */
+    @SuppressWarnings("deprecation")
+    private int installedVersionCode() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info == null ? 0 : info.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** `2.0.11` 같은 버전 문자열 비교 — 왼쪽이 크면 양수. 숫자가 아닌 부분은 0으로 본다. */
+    private static int compareVersion(String a, String b) {
+        String[] x = textOr(a, "").replace("v", "").split("\\.");
+        String[] y = textOr(b, "").replace("v", "").split("\\.");
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int xi = i < x.length ? parseNum(x[i]) : 0;
+            int yi = i < y.length ? parseNum(y[i]) : 0;
+            if (xi != yi) {
+                return xi > yi ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
+    private static int parseNum(String s) {
+        int dot = s == null ? -1 : s.indexOf('-');
+        String head = dot >= 0 ? s.substring(0, dot) : s;
+        try {
+            return (int) Long.parseLong(head.trim());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static String textOr(String s, String fallback) {
+        return s == null || s.trim().isEmpty() ? fallback : s.trim();
+    }
+
+    /** versions.json 의 `rustusbnet` 항목 하나. */
+    private static final class UpdateInfo {
+        String version = "";
+        int code = 0;
+        String apkUrl = "";
+        String notes = "";
+        long size = 0;
     }
 
     /** 화면에 붙일 앱 버전 — `PackageManager` 의 `versionName` 을 읽어 `v2.0.7` 형태로 만든다. */
