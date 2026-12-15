@@ -38,7 +38,7 @@ pub const MTU: usize = 1500;
 ///
 /// HELLO 로 상대에게도 이 값이 그대로 실려 간다(`frame::hello_payload`) — 상대 폰 앱이
 /// 구버전이면 화면이 "내 앱을 USB 로 보낼까요" 를 물을 수 있다.
-pub const VERSION: u32 = 2_00_11;
+pub const VERSION: u32 = 2_00_12;
 
 /// `2_00_11` 같은 숫자 버전을 `"2.0.11"` 으로 쓴다(로그·화면·릴리스 문구).
 pub fn version_text(v: u32) -> String {

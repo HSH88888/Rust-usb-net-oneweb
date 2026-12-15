@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -26,6 +27,8 @@ import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
@@ -139,7 +142,8 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
 
     // 차단 화면
-    private TextView blockPill;
+    /** `데이터 차단` 화면 전체를 감싸는 스크롤 — 키보드가 올라와도 같이 밀린다. */
+    private ScrollView blockScroll;
     private TextView blockTitle;
     private TextView blockSummary;
     private TextView blockDropped;
@@ -152,6 +156,10 @@ public class MainActivity extends Activity {
     private Switch guardSwitch;
     private Switch pauseSwitch;
     private Switch systemSwitch;
+    /** 스위치 세 개의 긴 설명을 담는 상자 — 기본은 접혀 있다. */
+    private LinearLayout detailBox;
+    private TextView detailToggle;
+    private boolean detailOpen = false;
 
     // 차단 — 진단
     private TextView netValue;
@@ -230,34 +238,56 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            refreshUsb();
-            refreshBlock();
-            long now = System.currentTimeMillis();
-            if (now - todayAt > 5_000L) {
-                todayAt = now;
-                io.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        final long today = Usage.mobileBytes(
-                                getApplicationContext(), Guard.PERIOD_DAILY);
-                        final long month = Usage.mobileBytes(
-                                getApplicationContext(), Guard.PERIOD_MONTHLY);
-                        final boolean ok = Usage.hasAccess(getApplicationContext());
-                        runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                todayBytes = today;
-                                monthBytes = month;
-                                usageOk = ok;
-                                refreshBlockNumbers();
-                            }
-                        });
-                    }
-                });
+            // 글자를 치고 있는 동안에는 0.5초 갱신을 멈춘다 — 갱신이 글자·커서·스크롤을 건드려
+            // 키보드로 친 글자가 씹히는 일을 막는다. 포커스를 잃으면 바로 다시 돈다.
+            if (!editingText()) {
+                refreshUsb();
+                refreshBlock();
+                long now = System.currentTimeMillis();
+                if (now - todayAt > 5_000L) {
+                    todayAt = now;
+                    io.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            final long today = Usage.mobileBytes(
+                                    getApplicationContext(), Guard.PERIOD_DAILY);
+                            final long month = Usage.mobileBytes(
+                                    getApplicationContext(), Guard.PERIOD_MONTHLY);
+                            final boolean ok = Usage.hasAccess(getApplicationContext());
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    todayBytes = today;
+                                    monthBytes = month;
+                                    usageOk = ok;
+                                    refreshBlockNumbers();
+                                }
+                            });
+                        }
+                    });
+                }
             }
             handler.postDelayed(this, 500);
         }
     };
+
+    /** 지금 글자를 치고 있는 칸이 있는가(앱 검색·데이터 한도 직접 입력). */
+    private boolean editingText() {
+        return (searchInput != null && searchInput.hasFocus())
+                || (capInput != null && capInput.hasFocus());
+    }
+
+    /** 탭을 옮길 때 입력칸의 포커스와 키보드를 닫는다(안 그러면 0.5초 갱신이 계속 쉬어 버린다). */
+    private void dropInputFocus() {
+        if (searchInput != null && searchInput.hasFocus()) {
+            hideKeyboard(searchInput);
+            searchInput.clearFocus();
+        }
+        if (capInput != null && capInput.hasFocus()) {
+            hideKeyboard(capInput);
+            capInput.clearFocus();
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -418,6 +448,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int which) {
+        dropInputFocus();
         tab = which;
         usbPage.setVisibility(which == TAB_USB ? View.VISIBLE : View.GONE);
         blockPage.setVisibility(which == TAB_BLOCK ? View.VISIBLE : View.GONE);
@@ -524,19 +555,22 @@ public class MainActivity extends Activity {
      * `데이터 차단` 화면 — 한앱 데이터(phone-internet-only v2.0.2)와 같은 구성.
      *
      * <p>위쪽 상태 카드에 스위치 세 개(차단 · 와이파이에서는 멈추기 · 시스템 서비스 자동 허용)를
-     * 두고, 그 아래 서브탭 **[허용 앱] · [데이터 한도] · [진단]** 으로 나눈다. 서브탭마다 자기
-     * 스크롤을 가지므로 한도를 저장해도 화면이 맨 밑으로 튀지 않는다(포커스를 건드리지 않음).</p>
+     * 두고, 그 아래 서브탭 **[허용 앱] · [데이터 한도] · [진단]** 으로 나눈다.</p>
+     *
+     * <p><b>전체를 하나의 ScrollView 로 감싼다</b>(v2.0.12). 예전에는 서브탭마다 자기 스크롤을 갖고
+     * 아래 영역이 `weight 1` 로 남은 높이를 받았는데, 위쪽 카드가 화면의 절반을 먹는 데다
+     * **키보드가 올라오면 창이 줄어들어 입력 영역이 0dp 로 찌그러졌다** — 글자를 쳐도 칸이 보이지
+     * 않아 “입력이 안 되는” 것처럼 느껴졌다. 이제 화면 전체가 스크롤되므로 키보드가 올라와도
+     * 입력칸까지 스크롤해서 볼 수 있고, 한도를 저장해도 화면이 맨 밑으로 튀지 않는다.</p>
      */
     private View buildBlockPage() {
+        blockScroll = new ScrollView(this);
+        blockScroll.setFillViewport(true);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
-        blockPill = textView("●  차단 꺼짐", 15, DIM, true);
-        blockPill.setGravity(Gravity.CENTER);
-        blockPill.setPadding(dp(12), dp(10), dp(12), dp(10));
-        blockPill.setBackground(roundRect(CARD, dp(10), LINE));
-        root.addView(blockPill, matchWidth(0, 0, 0, dp(6)));
-
+        // `● 모바일 데이터 차단 중 · 허용 1개` 배너는 아래 상태 카드 첫 줄과 같은 말이었다 — 지웠다.
         root.addView(buildStatusCard(), matchWidth(0, 0, 0, dp(6)));
 
         LinearLayout tabs = new LinearLayout(this);
@@ -567,31 +601,35 @@ public class MainActivity extends Activity {
         tabs.addView(btDiag, weight(1f));
         root.addView(tabs, matchWidth(0, 0, 0, dp(6)));
 
-        FrameLayout content = new FrameLayout(this);
+        // 페이지를 겹쳐 두지 않는다 — 한 번에 하나만 보이므로 LinearLayout 이면 높이도 그 페이지 높이가 된다.
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
         appsPage = buildAppsPage();
         capPage = buildCapPage();
         diagPage = buildDiagPage();
-        content.addView(appsPage, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        content.addView(capPage, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        content.addView(diagPage, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        content.addView(appsPage, matchWidth(0, 0, 0, 0));
+        content.addView(capPage, matchWidth(0, 0, 0, 0));
+        content.addView(diagPage, matchWidth(0, 0, 0, 0));
         root.addView(content, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        blockScroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
         showBlockTab(TAB_APPS);
-        return root;
+        return blockScroll;
     }
 
-    /** 상단 카드 — 상태 문장 + 차단 스위치, 그리고 설정 스위치 두 개. */
+    /** 상단 카드 — 상태 문장 + 스위치 세 개. 긴 설명은 `설명 더 보기` 로 접어 둔다. */
     private View buildStatusCard() {
         LinearLayout card = card();
+        // 위쪽이 화면을 다 먹지 않게 카드 안쪽 여백을 조금 줄인다.
+        card.setPadding(dp(14), dp(10), dp(14), dp(8));
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        blockTitle = textView("●  차단 꺼짐", 18, DIM, true);
+        blockTitle = textView("●  차단 꺼짐", 17, DIM, true);
         blockTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         top.addView(blockTitle);
@@ -613,11 +651,11 @@ public class MainActivity extends Activity {
         top.addView(guardSwitch);
         card.addView(top);
 
-        blockSummary = textView("허용 앱 0개 · 나머지 앱은 모바일 데이터 차단", 13, DIM, false);
-        blockSummary.setPadding(0, dp(6), 0, 0);
+        blockSummary = textView("나머지 앱은 모바일 데이터 차단", 12, DIM, false);
+        blockSummary.setPadding(0, dp(2), 0, 0);
         card.addView(blockSummary);
 
-        blockDropped = textView("", 13, DIM, false);
+        blockDropped = textView("", 12, DIM, false);
         blockDropped.setPadding(0, dp(2), 0, 0);
         card.addView(blockDropped);
 
@@ -636,7 +674,7 @@ public class MainActivity extends Activity {
                 refreshBlock();
             }
         });
-        card.addView(switchRow("와이파이에서는 멈추기", "와이파이에 연결되면 차단을 잠시 꺼요", pauseSwitch));
+        card.addView(switchRow("와이파이에서는 멈추기", pauseSwitch));
 
         card.addView(divider());
 
@@ -653,28 +691,49 @@ public class MainActivity extends Activity {
                 refreshBlock();
             }
         });
-        card.addView(switchRow("인터넷 유지용 최소 시스템 서비스 자동 허용",
-                "Google Play 서비스·NetworkStack 등 기본 연결 서비스가 같이 통과해야 고른 앱도 "
-                        + "인터넷이 돼요. 설치된 것만 자동으로 넣어요.",
-                systemSwitch));
+        card.addView(switchRow("인터넷 유지용 시스템 서비스 자동 허용", systemSwitch));
+
+        // 긴 설명 — 기본은 접어 두고 `설명 더 보기` 로 편다(위 카드가 화면을 다 먹지 않게).
+        detailBox = new LinearLayout(this);
+        detailBox.setOrientation(LinearLayout.VERTICAL);
+        detailBox.setPadding(0, dp(2), 0, dp(2));
+        detailBox.setVisibility(View.GONE);
+        detailBox.addView(detailLine("와이파이에서는 멈추기 — 와이파이에 연결되면 차단을 잠시 꺼요."));
+        detailBox.addView(detailLine("시스템 서비스 자동 허용 — Google Play 서비스·NetworkStack 등 "
+                + "기본 연결 서비스가 같이 통과해야 고른 앱도 인터넷이 돼요. 설치된 것만 자동으로 넣어요."));
+        card.addView(detailBox);
+
+        detailToggle = textView("설명 더 보기 ▾", 12, BLUE, true);
+        detailToggle.setPadding(0, dp(6), 0, 0);
+        detailToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                detailOpen = !detailOpen;
+                detailBox.setVisibility(detailOpen ? View.VISIBLE : View.GONE);
+                detailToggle.setText(detailOpen ? "설명 접기 ▴" : "설명 더 보기 ▾");
+            }
+        });
+        card.addView(detailToggle);
         return card;
     }
 
-    /** 왼쪽에 제목·설명, 오른쪽에 스위치 하나. */
-    private View switchRow(String title, String desc, Switch sw) {
+    /** 접힌 설명 한 줄. */
+    private TextView detailLine(String text) {
+        TextView t = textView("· " + text, 12, DIM, false);
+        t.setPadding(0, dp(2), 0, 0);
+        return t;
+    }
+
+    /** 왼쪽에 제목 한 줄, 오른쪽에 스위치 — 설명은 위 `설명 더 보기` 로 빼두었기에 한 줄로 압축한다. */
+    private View switchRow(String title, Switch sw) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(8), 0, dp(8));
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setLayoutParams(new LinearLayout.LayoutParams(0,
+        row.setPadding(0, dp(2), 0, dp(2));
+        TextView t = textView(title, 14, TEXT, false);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(textView(title, 14, TEXT, false));
-        TextView d = textView(desc, 12, DIM, false);
-        d.setPadding(0, dp(2), dp(8), 0);
-        col.addView(d);
-        row.addView(col);
+        row.addView(t);
         row.addView(sw);
         return row;
     }
@@ -692,8 +751,29 @@ public class MainActivity extends Activity {
         searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         searchInput.setSingleLine(true);
         searchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchInput.setBackground(roundRect(0xFF0E151C, dp(8), LINE));
         searchInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        searchInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent e) {
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    hideKeyboard(v);
+                    return true;
+                }
+                return false;
+            }
+        });
+        searchInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (hasFocus) {
+                    revealInPage(v);
+                } else {
+                    refreshBlock();
+                }
+            }
+        });
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -738,21 +818,19 @@ public class MainActivity extends Activity {
 
         appList = new LinearLayout(this);
         appList.setOrientation(LinearLayout.VERTICAL);
-        ScrollView listScroll = new ScrollView(this);
-        listScroll.addView(appList);
-        root.addView(listScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        // 목록은 바깥 스크롤에 그대로 이어 붙인다 — 안쪽 스크롤이 높이를 0 으로 잡아
+        // 목록이 키보드 아래로 사라지던 문제를 없앤다.
+        root.addView(appList, matchWidth(0, 0, 0, dp(2)));
         return root;
     }
 
     // --- 서브탭: 데이터 한도 ----------------------------------------------
 
     private View buildCapPage() {
-        ScrollView scroll = new ScrollView(this);
+        // 바깥 `데이터 차단` 스크롤이 이미 있다 — 여기에 또 스크롤을 두면 키보드가 올라올 때
+        // 페이지가 찌그러져 입력칸이 화면 밖으로 밀려난다.
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(root, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
         LinearLayout capCard = card();
         capCard.addView(textView("한도 기준", 14, TEXT, true));
@@ -821,6 +899,31 @@ public class MainActivity extends Activity {
         capInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         capInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         capInput.setSingleLine(true);
+        // 키보드의 [완료] 를 누르면 바로 저장하고 키보드를 내린다.
+        capInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        capInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, android.view.KeyEvent e) {
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    applyCap();
+                    hideKeyboard(v);
+                    v.clearFocus();
+                    return true;
+                }
+                return false;
+            }
+        });
+        capInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (hasFocus) {
+                    // 키보드가 올라온 뒤에 입력칸이 보이도록 한 번 더 스크롤한다.
+                    revealInPage(v);
+                } else {
+                    refreshBlock();
+                }
+            }
+        });
         capInput.setBackground(roundRect(0xFF0E151C, dp(8), LINE));
         capInput.setPadding(dp(10), dp(8), dp(10), dp(8));
         capInput.setLayoutParams(new LinearLayout.LayoutParams(0,
@@ -918,7 +1021,7 @@ public class MainActivity extends Activity {
         paintUnits();
         paintPeriods();
         buildPresets();
-        return scroll;
+        return root;
     }
 
     // --- 서브탭: 진단 ----------------------------------------------------
@@ -959,14 +1062,17 @@ public class MainActivity extends Activity {
         blockLogScroll.setBackground(roundRect(CARD, dp(10), LINE));
         blockLogScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
         blockLogScroll.addView(blockLog);
-        root.addView(blockLogScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        // 로그 상자는 바깥 스크롤 안에 들어갔으므로 높이를 정해 준다(그냥 두면 끝없이 길어진다).
+        blockLogScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
+        root.addView(blockLogScroll);
         return root;
     }
 
     // --- 서브탭 전환 ------------------------------------------------------
 
     private void showBlockTab(int which) {
+        dropInputFocus();
         blockTab = which;
         appsPage.setVisibility(which == TAB_APPS ? View.VISIBLE : View.GONE);
         capPage.setVisibility(which == TAB_CAP ? View.VISIBLE : View.GONE);
@@ -979,6 +1085,15 @@ public class MainActivity extends Activity {
             updateAppCount();
         } else {
             refreshBlockNumbers();
+        }
+        // 서브탭을 바꿔도 이전 페이지의 스크롤 위치가 남아 있으면 혼란스럽다 — 위로 올린다.
+        if (blockScroll != null) {
+            blockScroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    blockScroll.scrollTo(0, 0);
+                }
+            });
         }
     }
 
@@ -1870,7 +1985,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshBlockNumbers() {
-        if (blockPill == null) {
+        if (blockTitle == null) {
             return;
         }
         int reason = UsbNetService.guardReason;
@@ -1888,8 +2003,6 @@ public class MainActivity extends Activity {
         } else {
             color = DIM;
         }
-        blockPill.setText("●  " + status);
-        blockPill.setTextColor(color);
         blockTitle.setText("●  " + status);
         blockTitle.setTextColor(color);
 
@@ -1899,8 +2012,8 @@ public class MainActivity extends Activity {
         int total = allApps.size();
         boolean autoSystem = store.autoAllowSystem();
 
-        blockSummary.setText("허용 앱 " + allowed + "개 · 나머지 앱은 모바일 데이터 차단"
-                + (autoSystem ? " · 시스템 연결 서비스는 자동 허용" : ""));
+        blockSummary.setText("나머지 앱은 모바일 데이터 차단"
+                + (autoSystem ? " · 시스템 연결 서비스 자동 허용" : ""));
 
         netValue.setText(UsbNetService.networkLabel);
         guardValue.setText(status);
@@ -2040,6 +2153,14 @@ public class MainActivity extends Activity {
     }
 
     private void syncCapInput() {
+        if (capInput == null || capHint == null) {
+            return;
+        }
+        if (capInput.hasFocus()) {
+            // 사용자가 지금 치고 있는 글자는 건드리지 않는다 — 저장된 값으로 되돌리면
+            // 키보드로 친 숫자가 사라져 “입력이 안 되는” 것처럼 보인다.
+            return;
+        }
         long cap = new GuardStore(this).capBytes();
         if (cap <= 0) {
             capInput.setText("");
@@ -2478,6 +2599,40 @@ public class MainActivity extends Activity {
             return "?";
         }
         return (v / 10_000) + "." + ((v / 100) % 100) + "." + (v % 100);
+    }
+
+    /** 키보드를 내린다(입력칸 포커스는 그대로). */
+    private void hideKeyboard(View v) {
+        if (v == null) {
+            return;
+        }
+        try {
+            InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (im != null) {
+                im.hideSoftInputFromWindow(v.getWindowToken(), 0);
+            }
+        } catch (Exception e) {
+            // 키보드를 내리지 못해도 입력에는 지장이 없다.
+        }
+    }
+
+    /**
+     * 키보드가 올라온 뒤 입력칸이 가리지 않게 스크롤 영역에 보이도록 부탁한다.
+     *
+     * <p>`adjustResize` 로 창이 줄어들면 안드로이드가 한 번 맞춰 주지만, 키보드 애니메이션이
+     * 끝난 다음(220ms) 에 한 번 더 맞춰 준다 — 높은 카드 밑에 있는 칸이 화면 밖에 남는 일을 막는다.</p>
+     */
+    private void revealInPage(final View field) {
+        if (field == null) {
+            return;
+        }
+        field.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                field.requestRectangleOnScreen(new Rect(0, -dp(56), field.getWidth(),
+                        field.getHeight() + dp(72)), true);
+            }
+        }, 220);
     }
 
     private TextView textView(String s, float size, int color, boolean bold) {
